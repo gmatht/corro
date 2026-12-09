@@ -87,7 +87,7 @@ pub enum ColumnAddr {
 pub const DEFAULT_MAX_COL_WIDTH: usize = 10;
 
 /// Logical cell address (stable across main resize where possible).
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CellAddr {
     /// `~` row: `row` 0 = the top header row; `col` is an objective [`ColumnAddr`].

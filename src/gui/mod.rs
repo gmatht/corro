@@ -333,12 +333,12 @@ impl App {
                         self.core.workbook = wb;
                     }
                     "tsv" => {
-                        let data = std::fs::read_to_string(p).map_err(|e| format!("failed to read TSV: {e}"))?;
-                        crate::io::import_tsv(&data, self.core.workbook.active_sheet_mut());
+                        crate::io::import_tsv_file(p, self.core.workbook.active_sheet_mut())
+                            .map_err(|e| format!("failed to read TSV: {e}"))?;
                     }
                     "csv" => {
-                        let data = std::fs::read_to_string(p).map_err(|e| format!("failed to read CSV: {e}"))?;
-                        crate::io::import_csv(&data, self.core.workbook.active_sheet_mut());
+                        crate::io::import_csv_file(p, self.core.workbook.active_sheet_mut())
+                            .map_err(|e| format!("failed to read CSV: {e}"))?;
                     }
                     _ => return Err(format!("unsupported file type: {ext}").into()),
                 }

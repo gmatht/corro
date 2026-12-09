@@ -75,7 +75,7 @@ Callers that multiply it:
   **every single non-empty write** (main, left, right, header, footer paths
   all do it).
 - Consequence: importing `N` cells into a column with `R` rows costs
-  `O(N·R)` — e.g. `import_delimited` (`io/mod.rs`, one `set` per field)
+  `O(N·R)` — e.g. `import_delimited_reader` (`io/mod.rs`, one `set` per field)
   re-scans the whole column per field. The same applies to paste/fill loops
   (`FillRange`, `RelFillRange`, `CopyFromTo` in `ops/mod.rs`) and to the
   per-cell `grid.set` inside duplicate/duplicate-range apply paths, which
@@ -264,7 +264,7 @@ borrowed access).
    `occupancy_sees_out_of_extent_main_header_cols`.
 2. **Defer auto-fit / cache column widths** — DONE (batching half). New
    `suspend_auto_fit`/`resume_auto_fit` (nesting-safe counter +
-   `auto_fit_pending` set) and `set_many`; wired through `import_delimited`
+   `auto_fit_pending` set) and `set_many`; wired through `import_delimited_reader`
    (also deleting a no-op pre-fit loop over empty columns), all `FillRange`/
    `RelFillRange`/`CopyFromTo`/duplicate-paste arms in `ops`, both
    `repair_all_formulas_after_*` functions, the log-replay loops (RAII

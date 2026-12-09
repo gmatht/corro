@@ -1365,19 +1365,17 @@ fn load_workbook_for_export(path: &std::path::Path) -> Result<corro::ops::Workbo
         "ods" => corro::ods::import_ods_workbook(path)
             .map_err(|e| format!("failed to import ODS: {e}")),
         "tsv" => {
-            let data = std::fs::read_to_string(path)
-                .map_err(|e| format!("failed to read TSV: {e}"))?;
             let mut workbook = corro::ops::WorkbookState::new();
             let state = workbook.active_sheet_mut();
-            corro::io::import_tsv(&data, state);
+            corro::io::import_tsv_file(path, state)
+                .map_err(|e| format!("failed to read TSV: {e}"))?;
             Ok(workbook)
         }
         "csv" => {
-            let data = std::fs::read_to_string(path)
-                .map_err(|e| format!("failed to read CSV: {e}"))?;
             let mut workbook = corro::ops::WorkbookState::new();
             let state = workbook.active_sheet_mut();
-            corro::io::import_csv(&data, state);
+            corro::io::import_csv_file(path, state)
+                .map_err(|e| format!("failed to read CSV: {e}"))?;
             Ok(workbook)
         }
         _ => Err(format!(

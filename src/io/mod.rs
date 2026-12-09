@@ -20,6 +20,7 @@ use std::fs;
 // hide a genuinely-unused import on the platforms that do compile it.
 #[cfg(any(not(target_arch = "wasm32"), target_os = "ios"))]
 use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, Cursor};
 use std::path::{Path, PathBuf};
 #[cfg(all(not(target_arch = "wasm32"), not(target_os = "ios")))]
 use std::sync::mpsc::Receiver;
@@ -1020,33 +1021,98 @@ pub fn tail_apply_workbook(
 }
 
 // ── Tabular import ───────────────────────────────────────────────────────────
+//
+// A CSV is read, not copied.  The old path held the whole file as one `String`,
+// a `Vec<&str>` of its lines, and a `Vec<Vec<String>>` of every field, then
+// copied each field again into the grid: peak memory was four to six times the
+// file.  This path keeps nine lines to decide the header and one line at rest,
+// and moves each field into `Grid::set` by value.
 
 pub fn import_tsv(data: &str, state: &mut SheetState) {
-    import_delimited(data, state, '\t');
+    let _ = import_tsv_reader(Cursor::new(data.as_bytes()), state);
 }
 
 pub fn import_csv(data: &str, state: &mut SheetState) {
-    import_delimited(data, state, ',');
+    let _ = import_csv_reader(Cursor::new(data.as_bytes()), state);
 }
 
-fn import_delimited(data: &str, state: &mut SheetState, delim: char) {
-    let lines: Vec<&str> = data.lines().collect();
-    if lines.is_empty() {
-        return;
-    }
+/// Import a TSV file without reading it into one string.  The only error is a
+/// read error: the parser has no error type, and a short or empty file is just
+/// fewer rows.
+pub fn import_tsv_file(path: &Path, state: &mut SheetState) -> std::io::Result<()> {
+    let f = fs::File::open(path)?;
+    import_tsv_reader(std::io::BufReader::with_capacity(64 * 1024, f), state)
+}
 
-    let mut rows: Vec<Vec<String>> = Vec::new();
-    for line in &lines {
-        if delim == ',' {
-            rows.push(parse_csv_line(line));
-        } else {
-            rows.push(line.split(delim).map(|s| s.to_string()).collect());
+/// Import a CSV file without reading it into one string.  See
+/// [`import_tsv_file`].
+pub fn import_csv_file(path: &Path, state: &mut SheetState) -> std::io::Result<()> {
+    let f = fs::File::open(path)?;
+    import_csv_reader(std::io::BufReader::with_capacity(64 * 1024, f), state)
+}
+
+pub fn import_tsv_reader<R: BufRead>(reader: R, state: &mut SheetState) -> std::io::Result<()> {
+    import_delimited_reader(reader, state, '\t')
+}
+
+pub fn import_csv_reader<R: BufRead>(reader: R, state: &mut SheetState) -> std::io::Result<()> {
+    import_delimited_reader(reader, state, ',')
+}
+
+fn fields_of(line: &str, delim: char) -> Vec<String> {
+    if delim == ',' {
+        parse_csv_line(line)
+    } else {
+        line.split(delim).map(|s| s.to_string()).collect()
+    }
+}
+
+/// A line as `str::lines()` would return it: without `\n`, and without the
+/// `\r` that precedes it.  A lone trailing `\r` (an old Mac terminator that
+/// `lines()` does not split on) is kept, so the two paths agree.
+fn strip_eol(line: &str) -> &str {
+    match line.strip_suffix('\n') {
+        Some(rest) => rest.strip_suffix('\r').unwrap_or(rest),
+        None => line,
+    }
+}
+
+fn insert_main_row(state: &mut SheetState, row: u32, fields: Vec<String>) {
+    for (ci, val) in fields.into_iter().enumerate() {
+        if !val.is_empty() {
+            state.grid.set(
+                &CellAddr::Main {
+                    row,
+                    col: ci as u32,
+                },
+                val,
+            );
         }
     }
+}
 
-    let max_cols = rows.iter().map(|r| r.len()).max().unwrap_or(0);
-    if max_cols == 0 {
-        return;
+fn import_delimited_reader<R: BufRead>(
+    mut reader: R,
+    state: &mut SheetState,
+    delim: char,
+) -> std::io::Result<()> {
+    // The header test needs a sample of nine lines: the first row is a header
+    // when it is all non-numeric and one of the next eight rows holds a
+    // number.  Hold only those, then insert a row and forget it.
+    let mut head: Vec<Vec<String>> = Vec::with_capacity(9);
+    let mut line = String::new();
+    let mut max_cols = 0usize;
+    while head.len() < 9 {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        let fields = fields_of(strip_eol(&line), delim);
+        max_cols = max_cols.max(fields.len());
+        head.push(fields);
+    }
+    if head.is_empty() {
+        return Ok(());
     }
 
     // Heuristic to decide whether the first row is a header row.
@@ -1054,18 +1120,13 @@ fn import_delimited(data: &str, state: &mut SheetState, delim: char) {
     // rows contain mostly non-string (numeric) values. This preserves the
     // historical behavior (treat first row as header when it contains text)
     // but avoids false positives by checking subsequent rows for numeric data.
-    let first_row = rows.first().unwrap();
-    let first_row_all_non_numeric = first_row.iter().all(|cell| {
+    let first_row_all_non_numeric = head[0].iter().all(|cell| {
         let t = cell.trim();
         // Treat empty as non-numeric (could be a header placeholder).
         t.is_empty() || t.parse::<f64>().is_err()
     });
-
-    // Inspect a sample of subsequent rows to see if they contain numeric data.
-    // If any non-empty value in the sample parses as a number, prefer treating
-    // the first row as a header.
     let mut subsequent_has_numeric = false;
-    for row in rows.iter().skip(1).take(8) {
+    for row in head.iter().skip(1).take(8) {
         for cell in row.iter() {
             let t = cell.trim();
             if !t.is_empty() && t.parse::<f64>().is_ok() {
@@ -1077,56 +1138,59 @@ fn import_delimited(data: &str, state: &mut SheetState, delim: char) {
             break;
         }
     }
+    let has_header = head.len() > 1 && first_row_all_non_numeric && subsequent_has_numeric;
 
-    let (header_row, data_rows) = if rows.len() <= 1 {
-        (None, &rows[..])
-    } else if first_row_all_non_numeric && subsequent_has_numeric {
-        (Some(&rows[0]), &rows[1..])
-    } else {
-        (None, &rows[..])
-    };
-
-    let mc = max_cols as u32;
-    let mr = data_rows.len() as u32;
-    state
-        .grid
-        .set_main_size(mr.max(1) as usize, mc.max(1) as usize);
+    // The header row is inserted at the end, when the sheet's final width is
+    // known: a header cell is a main or a margin cell depending on that width.
+    let header_cells = if has_header { Some(head.remove(0)) } else { None };
 
     // Batch the writes so each touched column is auto-fitted once at the end
-    // instead of once per cell (ALGORITHMS.md §2.2). The pre-fit loop the old
-    // code ran here was a no-op (columns are still empty at that point).
+    // instead of once per cell (ALGORITHMS.md §2.2).
     state.grid.suspend_auto_fit();
-    if let Some(hdr) = header_row {
-        use crate::grid::HEADER_ROWS;
-        let header_idx = (HEADER_ROWS - 1) as u32;
-        for (ci, val) in hdr.iter().enumerate() {
-            if !val.is_empty() {
-                let global_col = crate::grid::MARGIN_COLS as u32 + ci as u32;
-state.grid.set(
-                     &CellAddr::Header {
-                         row: header_idx,
-                         col: ColumnAddr::from_global(global_col as usize, mc as usize),
-                     },
-                     val.clone(),
-                 );
-            }
-        }
+    let mut data_rows: u32 = 0;
+    for fields in head {
+        insert_main_row(state, data_rows, fields);
+        data_rows += 1;
     }
 
-    for (ri, row) in data_rows.iter().enumerate() {
-        for (ci, val) in row.iter().enumerate() {
+    // One line at a time.  `BufReader` already reads 64 KiB per syscall, and
+    // auto-fit stays suspended until the end, so grouping lines into a batch
+    // would only add a second buffer: the fields move into the grid as they
+    // arrive and nothing else is held.
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        let fields = fields_of(strip_eol(&line), delim);
+        max_cols = max_cols.max(fields.len());
+        insert_main_row(state, data_rows, fields);
+        data_rows += 1;
+    }
+
+    let mc = max_cols.max(1) as u32;
+    state
+        .grid
+        .set_main_size(data_rows.max(1) as usize, mc as usize);
+
+    if let Some(hdr) = header_cells {
+        use crate::grid::HEADER_ROWS;
+        let header_idx = (HEADER_ROWS - 1) as u32;
+        for (ci, val) in hdr.into_iter().enumerate() {
             if !val.is_empty() {
+                let global_col = crate::grid::MARGIN_COLS as u32 + ci as u32;
                 state.grid.set(
-                    &CellAddr::Main {
-                        row: ri as u32,
-                        col: ci as u32,
+                    &CellAddr::Header {
+                        row: header_idx,
+                        col: ColumnAddr::from_global(global_col as usize, mc as usize),
                     },
-                    val.clone(),
+                    val,
                 );
             }
         }
     }
     state.grid.resume_auto_fit();
+    Ok(())
 }
 
 fn parse_csv_line(line: &str) -> Vec<String> {
@@ -1150,8 +1214,11 @@ fn parse_csv_line(line: &str) -> Vec<String> {
         } else if ch == '"' {
             in_quotes = true;
         } else if ch == ',' {
-            fields.push(current.clone());
-            current.clear();
+            // Move the field out instead of copying it: every field needs its
+            // own allocation in the grid anyway, so a clone would allocate the
+            // bytes twice and copy them once. The last field is pushed by value
+            // after the loop, the same way.
+            fields.push(std::mem::take(&mut current));
         } else {
             current.push(ch);
         }
@@ -1842,5 +1909,75 @@ addr: CellAddr::Header {
                 .as_deref(),
             Some("2")
         );
+    }
+
+    /// The streaming file import must store exactly what the string import
+    /// stores. Both run the same reader over a `Cursor`, so any difference is
+    /// a bug in the file path (buffering, batch edges, header placement).
+    ///
+    /// The first line is a header, which the reader holds back and inserts
+    /// after the width is known; the 300 data lines after it run through the
+    /// streaming loop. A temp file keeps the test free of fixture paths, so it
+    /// runs in CI.
+    #[test]
+    fn streamed_file_import_matches_string_import() {
+        use crate::grid::HEADER_ROWS;
+        use std::io::Write;
+
+        const DATA_ROWS: usize = 300;
+
+        for (delim, label) in [('\t', "tsv"), (',', "csv")] {
+            let mut text = String::new();
+            text.push_str(&["name", "value", "note"].join(&delim.to_string()));
+            text.push('\n');
+            for i in 0..DATA_ROWS {
+                text.push_str(&format!(
+                    "row {i}{delim}{}{delim}note {i}\n",
+                    i * 7
+                ));
+            }
+
+            let mut from_text = SheetState::new(1, 1);
+            if delim == '\t' {
+                import_tsv(&text, &mut from_text);
+            } else {
+                import_csv(&text, &mut from_text);
+            }
+
+            let mut tmp = NamedTempFile::new().unwrap();
+            tmp.write_all(text.as_bytes()).unwrap();
+            tmp.flush().unwrap();
+
+            let mut from_file = SheetState::new(1, 1);
+            if delim == '\t' {
+                import_tsv_file(tmp.path(), &mut from_file).unwrap();
+            } else {
+                import_csv_file(tmp.path(), &mut from_file).unwrap();
+            }
+
+            assert_eq!(from_file.grid.main_rows(), DATA_ROWS, "row count ({label})");
+            assert_eq!(from_file.grid.main_cols(), 3, "column count ({label})");
+            // The header row must land in the header band, not in the data.
+            assert_eq!(
+                from_file
+                    .grid
+                    .get(&CellAddr::Header {
+                        row: (HEADER_ROWS - 1) as u32,
+                        col: ColumnAddr::Main(0),
+                    })
+                    .as_deref(),
+                Some("name"),
+                "header row ({label})"
+            );
+
+            let mut text_cells: Vec<(CellAddr, String)> = from_text.grid.iter_nonempty().collect();
+            let mut file_cells: Vec<(CellAddr, String)> = from_file.grid.iter_nonempty().collect();
+            text_cells.sort();
+            file_cells.sort();
+            assert_eq!(
+                file_cells, text_cells,
+                "file path and string path differ ({label})"
+            );
+        }
     }
 }

@@ -489,15 +489,13 @@ fn parse_linked_source_kind(kind: &str) -> Option<LinkedSourceKind> {
 pub fn load_linked_sheet_state(source: &LinkedSource) -> Result<SheetState, std::io::Error> {
     match source.kind {
         LinkedSourceKind::Csv => {
-            let data = std::fs::read_to_string(&source.path)?;
             let mut state = SheetState::new(1, 1);
-            crate::io::import_csv(&data, &mut state);
+            crate::io::import_csv_file(&source.path, &mut state)?;
             Ok(state)
         }
         LinkedSourceKind::Tsv => {
-            let data = std::fs::read_to_string(&source.path)?;
             let mut state = SheetState::new(1, 1);
-            crate::io::import_tsv(&data, &mut state);
+            crate::io::import_tsv_file(&source.path, &mut state)?;
             Ok(state)
         }
         LinkedSourceKind::Ods => {
