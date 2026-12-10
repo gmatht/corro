@@ -19,6 +19,7 @@
 // calls our `main` directly, skipping std::rt entirely. Normal targets keep
 // the standard Rust entry (and `cargo test` keeps working).
 #![cfg_attr(all(target_family = "rust9x", target_env = "msvc"), no_main)]
+#![cfg_attr(p32l64, no_main)]
 
 #[cfg(feature = "ratatui")]
 use corro::ui::App as TuiApp;
@@ -344,7 +345,54 @@ fn windows_console_action(
     }
 }
 
-#[cfg(all(not(target_arch = "wasm32"), not(all(target_family = "rust9x", target_env = "msvc"))))]
+// p32l64 is built with `#![no_main]`, so Rust's runtime never captures the
+// process arguments and `std::env::args()` would be empty.  The C entry point
+// below reads argc/argv from glibc instead and stores them here.
+#[cfg(all(p32l64, not(target_arch = "wasm32")))]
+static P32_ARGS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+#[cfg(all(p32l64, not(target_arch = "wasm32")))]
+fn p32_set_args(argc: i32, argv: *const *const u8) {
+    let mut args = Vec::new();
+    if !argv.is_null() {
+        // The C side of this binary is LP64, so argv is an array of 8-byte
+        // slots that hold zero-extended 4-byte pointers.  Rust's usize is 4
+        // bytes here, so `argv.add(i)` would step 4 bytes and read the high
+        // half of slot 0 -- NULL -- and the loop would stop after argv[0].
+        // Read each slot as u64 and keep its low 32 bits.
+        let slots = argv as *const u64;
+        for i in 0..argc.max(0) as usize {
+            let p = unsafe { *slots.add(i) } as usize;
+            if p == 0 {
+                break;
+            }
+            let p = p as *const u8;
+            let mut len = 0usize;
+            while len < 4096 && unsafe { *p.add(len) } != 0 {
+                len += 1;
+            }
+            let bytes = unsafe { std::slice::from_raw_parts(p, len) };
+            args.push(String::from_utf8_lossy(bytes).into_owned());
+        }
+    }
+    let _ = P32_ARGS.set(args);
+}
+
+#[cfg(all(p32l64, not(target_arch = "wasm32")))]
+fn p32_argv0() -> Option<String> {
+    P32_ARGS.get().and_then(|args| args.first().cloned())
+}
+
+#[cfg(all(p32l64, not(target_arch = "wasm32"), not(all(target_family = "rust9x", target_env = "msvc"))))]
+fn cli_args() -> impl Iterator<Item = String> {
+    P32_ARGS
+        .get()
+        .map(|args| args.iter().skip(1).cloned().collect::<Vec<_>>())
+        .unwrap_or_default()
+        .into_iter()
+}
+
+#[cfg(all(not(p32l64), not(target_arch = "wasm32"), not(all(target_family = "rust9x", target_env = "msvc"))))]
 fn cli_args() -> impl Iterator<Item = String> {
     std::env::args().skip(1)
 }
@@ -429,7 +477,9 @@ fn parse_args() -> Result<Args, String> {
     // it to honor a name match like an explicit choice.
     #[cfg(all(target_family = "rust9x", target_env = "msvc"))]
     let argv0 = win95_args().into_iter().next();
-    #[cfg(not(all(target_family = "rust9x", target_env = "msvc")))]
+    #[cfg(all(p32l64, not(all(target_family = "rust9x", target_env = "msvc"))))]
+    let argv0 = p32_argv0();
+    #[cfg(all(not(p32l64), not(all(target_family = "rust9x", target_env = "msvc"))))]
     let argv0 = std::env::args().next();
     let mut ui = {
         argv0
@@ -913,10 +963,19 @@ fn main() {
 
 #[cfg(all(
     not(target_arch = "wasm32"),
-    not(all(target_family = "rust9x", target_env = "msvc"))
+    not(all(target_family = "rust9x", target_env = "msvc")),
+    not(p32l64)
 ))]
 fn main() {
     corro_main();
+}
+
+#[cfg(all(p32l64, not(target_arch = "wasm32")))]
+#[no_mangle]
+pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
+    p32_set_args(argc, argv);
+    corro_main();
+    0
 }
 
 /// The CLI entry point's body.
@@ -940,6 +999,8 @@ fn corro_main() {
     // detach stderr, so an undebuggable abort is otherwise all you get.
     // /tmp/corro-panic.log then names the panic site (e.g. which key
     // sequence tripped it) instead of leaving only "Aborted (core dumped)".
+    #[cfg(not(p32l64))]
+    {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         // Windows 9x: NEVER chain to the default hook. It prints the panic to
@@ -1016,6 +1077,7 @@ fn corro_main() {
             default_hook(info);
         }
     }));
+    }
     let (res, exit_message) = try_main();
     if let Some(msg) = exit_message {
         // Print to both stderr and stdout and flush so the message is
@@ -1029,6 +1091,10 @@ fn corro_main() {
         let _ = std::io::stderr().flush();
         let _ = std::io::stdout().flush();
 
+        // Fallback file writes are skipped on p32l64: Path::join/to_os_string
+        // triggers a ptr::copy_nonoverlapping UB check on the low stack.
+        #[cfg(not(p32l64))]
+        {
         // Fallback file write.
         if let Ok(xdg) = std::env::var("XDG_STATE_HOME") {
             let mut dir = std::path::PathBuf::from(xdg);
@@ -1060,6 +1126,7 @@ fn corro_main() {
                 use std::io::Write as _;
                 writeln!(f, "{}", msg)
             });
+        }
         }
     }
     if let Err(e) = res {

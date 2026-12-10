@@ -837,32 +837,32 @@ struct SortCache {
 #[derive(Clone, Debug)]
 pub struct Grid {
     /// Main cells; absent key = empty.
-    pub main_cells: HashMap<(u32, u32), String>,
+    pub main_cells: BTreeMap<(u32, u32), String>,
     /// Logical main size: at least 1×1; grows with data/cursor.
     pub extent_main_rows: u32,
     pub extent_main_cols: u32,
     /// Left margin: (main_row, margin_col).
-    pub left: HashMap<(u32, MarginIndex), String>,
+    pub left: BTreeMap<(u32, MarginIndex), String>,
     /// Right margin: (main_row, margin_col).
-    pub right: HashMap<(u32, MarginIndex), String>,
+    pub right: BTreeMap<(u32, MarginIndex), String>,
     /// Default display width cap for columns.
     pub max_col_width: usize,
     /// Optional per-global-column display width overrides.
-    pub col_width_overrides: HashMap<usize, usize>,
+    pub col_width_overrides: BTreeMap<usize, usize>,
     /// Optional sorted main-column view order.
     pub view_sort_cols: Vec<SortSpec>,
     /// Column-wide format for all cells in a global column.
-    pub col_all_formats: HashMap<usize, CellFormat>,
+    pub col_all_formats: BTreeMap<usize, CellFormat>,
     /// Column-wide format for main-region cells in a global column.
-    pub col_data_formats: HashMap<usize, CellFormat>,
+    pub col_data_formats: BTreeMap<usize, CellFormat>,
     /// Column-wide format for header/footer/margin cells in a global column.
-    pub col_special_formats: HashMap<usize, CellFormat>,
+    pub col_special_formats: BTreeMap<usize, CellFormat>,
     /// Exact-cell overrides used for Cell/Selection formatting.
-    pub cell_formats: HashMap<CellAddr, CellFormat>,
-    pub header: HashMap<(u32, ColumnAddr), String>,
-    pub footer: HashMap<(u32, ColumnAddr), String>,
-    pub(crate) spill_followers: HashMap<CellAddr, String>,
-    pub(crate) spill_errors: HashMap<CellAddr, &'static str>,
+    pub cell_formats: BTreeMap<CellAddr, CellFormat>,
+    pub header: BTreeMap<(u32, ColumnAddr), String>,
+    pub footer: BTreeMap<(u32, ColumnAddr), String>,
+    pub(crate) spill_followers: BTreeMap<CellAddr, String>,
+    pub(crate) spill_errors: BTreeMap<CellAddr, &'static str>,
     pub(crate) volatile_seed: u64,
     /// When false, [`crate::formula::refresh_spills`] is a cheap no-op (spill maps unchanged).
     pub(crate) spills_dirty: bool,
@@ -878,9 +878,9 @@ pub struct Grid {
     right_row_counts: BTreeMap<u32, usize>,
     right_col_counts: BTreeMap<usize, usize>,
     header_row_counts: BTreeMap<u32, usize>,
-    header_col_counts: HashMap<ColumnAddr, usize>,
+    header_col_counts: BTreeMap<ColumnAddr, usize>,
     footer_row_counts: BTreeMap<u32, usize>,
-    footer_col_counts: HashMap<ColumnAddr, usize>,
+    footer_col_counts: BTreeMap<ColumnAddr, usize>,
     /// Stored cells holding spreadsheet formulas (`is_formula`), across all
     /// regions. Lets `refresh_spills` skip its fixpoint passes in O(1) when
     /// there is nothing to evaluate (ALGORITHMS.md §2.5). Maintained in
@@ -892,7 +892,7 @@ pub struct Grid {
     /// `O(log W)` instead of scanning the column in `O(R)`. Maintained
     /// incrementally in `set`, rebuilt when global-column identities shift
     /// (main-width resize/grow, column moves) or bulk drops happen.
-    col_content_widths: HashMap<usize, BTreeMap<usize, usize>>,
+    col_content_widths: BTreeMap<usize, BTreeMap<usize, usize>>,
     // --- Batched auto-fit deferral ---
     /// Nesting depth of auto-fit suspension (see `suspend_auto_fit`).
     auto_fit_suspend: u32,
@@ -943,22 +943,22 @@ impl Default for Grid {
 impl Grid {
     pub fn new(main_rows: u32, main_cols: u32) -> Self {
         let g = Grid {
-            main_cells: HashMap::new(),
+            main_cells: BTreeMap::new(),
             extent_main_rows: main_rows.max(1),
             extent_main_cols: main_cols.max(1),
-            left: HashMap::new(),
-            right: HashMap::new(),
+            left: BTreeMap::new(),
+            right: BTreeMap::new(),
             max_col_width: DEFAULT_MAX_COL_WIDTH,
-            col_width_overrides: HashMap::new(),
+            col_width_overrides: BTreeMap::new(),
             view_sort_cols: Vec::new(),
-            col_all_formats: HashMap::new(),
-            col_data_formats: HashMap::new(),
-            col_special_formats: HashMap::new(),
-            cell_formats: HashMap::new(),
-            header: HashMap::new(),
-            footer: HashMap::new(),
-            spill_followers: HashMap::new(),
-            spill_errors: HashMap::new(),
+            col_all_formats: BTreeMap::new(),
+            col_data_formats: BTreeMap::new(),
+            col_special_formats: BTreeMap::new(),
+            cell_formats: BTreeMap::new(),
+            header: BTreeMap::new(),
+            footer: BTreeMap::new(),
+            spill_followers: BTreeMap::new(),
+            spill_errors: BTreeMap::new(),
             volatile_seed: 0,
             spills_dirty: true,
             min_extent_main_rows: 0,
@@ -970,11 +970,11 @@ impl Grid {
             right_row_counts: BTreeMap::new(),
             right_col_counts: BTreeMap::new(),
             header_row_counts: BTreeMap::new(),
-            header_col_counts: HashMap::new(),
+            header_col_counts: BTreeMap::new(),
             footer_row_counts: BTreeMap::new(),
-            footer_col_counts: HashMap::new(),
+            footer_col_counts: BTreeMap::new(),
             formula_cell_count: 0,
-            col_content_widths: HashMap::new(),
+            col_content_widths: BTreeMap::new(),
             auto_fit_suspend: 0,
             auto_fit_pending: BTreeSet::new(),
             data_revision: 0,
@@ -1000,11 +1000,11 @@ impl Grid {
         }
     }
 
-    fn occ_inc_hash<K: Eq + std::hash::Hash>(map: &mut HashMap<K, usize>, key: K) {
+    fn occ_inc_hash<K: Ord>(map: &mut BTreeMap<K, usize>, key: K) {
         *map.entry(key).or_insert(0) += 1;
     }
 
-    fn occ_dec_hash<K: Eq + std::hash::Hash>(map: &mut HashMap<K, usize>, key: &K) {
+    fn occ_dec_hash<K: Ord>(map: &mut BTreeMap<K, usize>, key: &K) {
         if let Some(cnt) = map.get_mut(key) {
             *cnt -= 1;
             if *cnt == 0 {
@@ -1019,11 +1019,11 @@ impl Grid {
         value.chars().count() + 1
     }
 
-    fn width_inc(map: &mut HashMap<usize, BTreeMap<usize, usize>>, col: usize, w: usize) {
+    fn width_inc(map: &mut BTreeMap<usize, BTreeMap<usize, usize>>, col: usize, w: usize) {
         *map.entry(col).or_default().entry(w).or_insert(0) += 1;
     }
 
-    fn width_dec(map: &mut HashMap<usize, BTreeMap<usize, usize>>, col: usize, w: usize) {
+    fn width_dec(map: &mut BTreeMap<usize, BTreeMap<usize, usize>>, col: usize, w: usize) {
         if let Some(buckets) = map.get_mut(&col) {
             if let Some(cnt) = buckets.get_mut(&w) {
                 *cnt -= 1;
@@ -1038,7 +1038,7 @@ impl Grid {
     }
 
     fn width_replace(
-        map: &mut HashMap<usize, BTreeMap<usize, usize>>,
+        map: &mut BTreeMap<usize, BTreeMap<usize, usize>>,
         col: usize,
         old_w: usize,
         new_w: usize,
@@ -1697,8 +1697,8 @@ impl Grid {
             }
         }
 
-        let mut remapped = HashMap::new();
-        for (col, width) in self.col_width_overrides.drain() {
+        let mut remapped = BTreeMap::new();
+        for (col, width) in std::mem::take(&mut self.col_width_overrides) {
             let new_col = remap_col(col, new_main_cols, old_right_start, new_right_start);
             if let Some(new_col) = new_col {
                 remapped.insert(new_col, width);
@@ -1718,8 +1718,8 @@ impl Grid {
             old_to_new[old_pos as usize] = new_pos;
         }
 
-        let mut remapped = HashMap::new();
-        for (col, width) in self.col_width_overrides.drain() {
+        let mut remapped = BTreeMap::new();
+        for (col, width) in std::mem::take(&mut self.col_width_overrides) {
             if col < MARGIN_COLS || col >= MARGIN_COLS + old_main_cols {
                 remapped.insert(col, width);
             } else {
@@ -1742,7 +1742,7 @@ impl Grid {
     }
 
     fn set_scoped_column_format(
-        map: &mut HashMap<usize, CellFormat>,
+        map: &mut BTreeMap<usize, CellFormat>,
         col: usize,
         format: CellFormat,
     ) {
@@ -1804,7 +1804,7 @@ impl Grid {
 
     pub fn remap_formats_for_resize(&mut self, old_main_cols: usize, new_main_cols: usize) {
         fn remap_map(
-            map: &mut HashMap<usize, CellFormat>,
+            map: &mut BTreeMap<usize, CellFormat>,
             old_main_cols: usize,
             new_main_cols: usize,
         ) {
@@ -1812,8 +1812,8 @@ impl Grid {
             let new_total = MARGIN_COLS + new_main_cols + MARGIN_COLS;
             let old_right_start = MARGIN_COLS + old_main_cols;
             let new_right_start = MARGIN_COLS + new_main_cols;
-            let mut remapped = HashMap::new();
-            for (col, fmt) in map.drain() {
+            let mut remapped = BTreeMap::new();
+            for (col, fmt) in std::mem::take(map) {
                 let new_col = if col < MARGIN_COLS {
                     Some(col)
                 } else if col < old_right_start {
@@ -2212,20 +2212,20 @@ impl Grid {
         for (new_pos, &old_r) in order.iter().enumerate() {
             new_pos_of_old[old_r as usize] = new_pos as u32;
         }
-        let mut new_main = HashMap::with_capacity(self.main_cells.len());
-        for ((r, c), v) in self.main_cells.drain() {
+        let mut new_main = BTreeMap::new();
+        for ((r, c), v) in std::mem::take(&mut self.main_cells) {
             new_main.insert((new_pos_of_old[r as usize], c), v);
         }
         self.main_cells = new_main;
 
-        let mut new_left = HashMap::with_capacity(self.left.len());
-        for ((r, mc), v) in self.left.drain() {
+        let mut new_left = BTreeMap::new();
+        for ((r, mc), v) in std::mem::take(&mut self.left) {
             new_left.insert((new_pos_of_old[r as usize], mc), v);
         }
         self.left = new_left;
 
-        let mut new_right = HashMap::with_capacity(self.right.len());
-        for ((r, mc), v) in self.right.drain() {
+        let mut new_right = BTreeMap::new();
+        for ((r, mc), v) in std::mem::take(&mut self.right) {
             new_right.insert((new_pos_of_old[r as usize], mc), v);
         }
         self.right = new_right;
@@ -2265,8 +2265,8 @@ impl Grid {
         for (new_pos, &old_c) in order.iter().enumerate() {
             new_pos_of_old[old_c as usize] = new_pos as u32;
         }
-        let mut new_main = HashMap::with_capacity(self.main_cells.len());
-        for ((r, c), v) in self.main_cells.drain() {
+        let mut new_main = BTreeMap::new();
+        for ((r, c), v) in std::mem::take(&mut self.main_cells) {
             new_main.insert((r, new_pos_of_old[c as usize]), v);
         }
         self.main_cells = new_main;
@@ -2278,7 +2278,7 @@ impl Grid {
         self.main_col_counts = next_main_cols;
 
         fn remap_sparse_main_cols_addr(
-            cells: &mut HashMap<(u32, ColumnAddr), String>,
+            cells: &mut BTreeMap<(u32, ColumnAddr), String>,
             order: &[u32],
             old_main_cols: usize,
         ) {
@@ -2287,8 +2287,8 @@ impl Grid {
                 old_to_new[old_pos as usize] = new_pos;
             }
 
-            let mut remapped = HashMap::new();
-            for ((row, col), value) in cells.drain() {
+            let mut remapped = BTreeMap::new();
+            for ((row, col), value) in std::mem::take(cells) {
                 let new_col = match col {
                     ColumnAddr::Main(idx) if (idx as usize) < old_main_cols => {
                         ColumnAddr::Main(old_to_new[idx as usize] as u32)
@@ -2312,7 +2312,7 @@ impl Grid {
             &mut self.header_col_counts,
             &mut self.footer_col_counts,
         ] {
-            let mut next: HashMap<ColumnAddr, usize> = HashMap::new();
+            let mut next: BTreeMap<ColumnAddr, usize> = BTreeMap::new();
             for (col, cnt) in counts.iter() {
                 let remapped = match col {
                     ColumnAddr::Main(idx) if (*idx as usize) < ec => {

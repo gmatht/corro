@@ -416,7 +416,7 @@ pub fn serialize_workbook_log(
             None
         };
         let mut base_values = std::collections::HashMap::new();
-        let mut addrs = std::collections::HashSet::new();
+        let mut addrs = std::collections::BTreeSet::new();
         if let Some(base) = &linked_base {
             for (addr, value) in base.grid.iter_nonempty() {
                 addrs.insert(addr.clone());
@@ -1228,14 +1228,14 @@ fn parse_csv_line(line: &str) -> Vec<String> {
 }
 
 /// Watches `path` for changes; poll [`LogWatcher::poll_dirty`].
-#[cfg(all(not(target_arch = "wasm32"), not(target_os = "ios")))]
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "ios"), not(p32l64)))]
 pub struct LogWatcher {
     _watcher: notify::RecommendedWatcher,
     pub path: PathBuf,
     rx: Receiver<notify::Result<notify::Event>>,
 }
 
-#[cfg(all(not(target_arch = "wasm32"), not(target_os = "ios")))]
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "ios"), not(p32l64)))]
 impl LogWatcher {
     pub fn new(path: PathBuf) -> Result<Self, IoError> {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1267,13 +1267,13 @@ impl LogWatcher {
 /// user-space recursive watcher available to a sandboxed app, and the file it
 /// cares about is inside the app container, so a size poll is both simpler and
 /// sufficient (the same reasoning as wasm).
-#[cfg(any(target_arch = "wasm32", target_os = "ios"))]
+#[cfg(any(target_arch = "wasm32", target_os = "ios", p32l64))]
 pub struct LogWatcher {
     pub path: PathBuf,
     offset: u64,
 }
 
-#[cfg(any(target_arch = "wasm32", target_os = "ios"))]
+#[cfg(any(target_arch = "wasm32", target_os = "ios", p32l64))]
 impl LogWatcher {
     pub fn new(path: PathBuf) -> Result<Self, IoError> {
         let offset = if path.exists() {

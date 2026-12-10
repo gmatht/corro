@@ -39,7 +39,7 @@ use ratatui::prelude::*;
 use ratatui::widgets::{
     Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{self, stdout};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -6687,7 +6687,7 @@ impl App {
         };
         let last_main = (main_cols - 1) as u32;
 
-        let mut old: HashMap<CellAddr, String> = HashMap::new();
+        let mut old: BTreeMap<CellAddr, String> = BTreeMap::new();
         for (addr, v) in self.state.grid.iter_nonempty() {
             match &addr {
                 CellAddr::Header { col, .. } => {
@@ -6743,7 +6743,7 @@ impl App {
             }
         }
 
-        let mut new: HashMap<CellAddr, String> = HashMap::new();
+        let mut new: BTreeMap<CellAddr, String> = BTreeMap::new();
         for (row, line) in h_lines {
             for (l, val) in Self::margin_line_map_insert_after(&line, c0, m) {
                 new.insert(
@@ -9252,20 +9252,15 @@ impl App {
         let special_picker = self.special_picker;
         let agg_picker = self.agg_picker;
         let has_tabs = self.workbook.sheet_count() > 1;
-        let constraints = vec![
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Min(3),
-            Constraint::Length(1),
-        ];
-        let layout = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints(constraints)
-            .split(f.area());
-        let menubar_area = layout[0];
-        let formula_area = layout[1];
-        let grid_area = layout[2];
-        let hints_area = layout[3];
+        // P32L64: avoid ratatui's Layout::split (cassowary solver) which
+        // crashes under p32; compute the four vertical bands manually.
+        let area = f.area();
+        let menubar_area = Rect::new(area.x, area.y, area.width, 1.min(area.height));
+        let formula_area = Rect::new(area.x, area.y.saturating_add(1), area.width, 1.min(area.height.saturating_sub(1)));
+        let hints_h = 1u16.min(area.height.saturating_sub(2));
+        let grid_h = area.height.saturating_sub(2 + hints_h).max(3);
+        let grid_area = Rect::new(area.x, area.y.saturating_add(2), area.width, grid_h);
+        let hints_area = Rect::new(area.x, area.y.saturating_add(2 + grid_h), area.width, hints_h);
 
         let sentinel = Block::default().borders(Borders::ALL);
         let inner = sentinel.inner(grid_area);
@@ -9283,7 +9278,7 @@ impl App {
         // can visually distinguish previewed (non-committed) cells while
         // rendering.
         let mut preview_grid: Option<Grid> = None;
-        let mut previewed_addrs: Option<HashSet<CellAddr>> = None;
+        let mut previewed_addrs: Option<BTreeSet<CellAddr>> = None;
         if let Mode::Edit { buffer, .. } = &self.mode {
             // Preview the edit buffer in-place like addr_at does.
             let mut g = self.state.grid.clone();
@@ -9309,7 +9304,7 @@ impl App {
             // previewed (non-committed) cells specially.
             if let Some(Op::FillRange { cells }) = self.extrapolate_selection() {
                 let mut g = self.state.grid.clone();
-                let mut s: HashSet<CellAddr> = HashSet::new();
+                let mut s: BTreeSet<CellAddr> = BTreeSet::new();
                 for (addr, value) in cells.iter() {
                     g.set(addr, value.clone());
                     s.insert(addr.clone());
@@ -10017,18 +10012,11 @@ impl App {
 
         let n = lines.len().min(inner_h);
         if n > 0 {
-            let mut constraints: Vec<Constraint> = (0..n).map(|_| Constraint::Length(1)).collect();
-            if inner.height > n as u16 {
-                constraints.push(Constraint::Min(0));
-            }
-            let row_areas = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints(constraints)
-                .split(inner);
             for i in 0..n {
+                let row_area = Rect::new(inner.x, inner.y.saturating_add(i as u16), inner.width, 1);
                 f.render_widget(
                     Paragraph::new(lines[i].clone()).left_aligned(),
-                    row_areas[i],
+                    row_area,
                 );
             }
         }

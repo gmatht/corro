@@ -8,6 +8,8 @@ use std::path::PathBuf;
 /// Shared with `try_main`, which redirects the process's stderr here so
 /// debug `eprintln!` traces never corrupt the TUI.
 pub fn debug_log_path() -> Option<PathBuf> {
+    #[cfg(p32l64)]
+    { return None; }
     fn nonempty(v: Option<String>) -> Option<String> {
         v.filter(|s| !s.trim().is_empty())
     }
