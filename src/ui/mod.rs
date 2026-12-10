@@ -12524,8 +12524,18 @@ Alt+B·label|data {b}   Alt+X·clipboard   ↑/↓/k/j   PgUp/PgDn   path or emp
                         return Ok(false);
                     }
                 }
+                // With no file open, `o` is the Open path shortcut the status
+                // line names, so the type-to-edit catch-all must not turn it
+                // into an edit of A1.  Any other character (and `o` itself
+                // once a file is bound) still starts a cell edit.
+                // A linked source sets `source_path` instead of `path`, and
+                // that also counts as a file being open.
+                let no_file_open = self.path.is_none() && self.source_path.is_none();
+                let open_path_shortcut =
+                    no_file_open && matches!(key.code, KeyCode::Char('o'));
                 if matches!(key.code, KeyCode::Char(c) if !c.is_control())
                     && key.modifiers.is_empty()
+                    && !open_path_shortcut
                 {
                     if let KeyCode::Char(c) = key.code {
                         self.edit_special_palette = false;
@@ -14421,6 +14431,34 @@ mod drive_feature_tests {
         let mut app = App::new(None);
         menu(&mut app, 'f', 'o');
         assert!(matches!(app.mode, Mode::OpenPath { .. }), "File▸Open opens OpenPath mode");
+    }
+
+    /// The status line says "No file — press o to set path", so `o` must
+    /// reach the OpenPath arm instead of the type-to-edit catch-all.
+    #[test]
+    fn plain_o_opens_path_when_nothing_is_open() {
+        let mut app = App::new(None);
+        app.path = None;
+        app.source_path = None;
+        press(&mut app, KeyCode::Char('o'), KeyModifiers::empty());
+        assert!(
+            matches!(app.mode, Mode::OpenPath { .. }),
+            "o with no file open must open the path prompt, got {:?}",
+            app.mode
+        );
+    }
+
+    /// With a file bound, `o` is ordinary cell input again (the hint is gone
+    /// from the status line).
+    #[test]
+    fn plain_o_starts_an_edit_when_a_path_is_set() {
+        let mut app = App::new(None);
+        app.path = Some(PathBuf::from("/tmp/o-starts-edit.corro"));
+        press(&mut app, KeyCode::Char('o'), KeyModifiers::empty());
+        match &app.mode {
+            Mode::Edit { buffer, .. } => assert_eq!(buffer, "o"),
+            other => panic!("o with a path must start an edit, got {other:?}"),
+        }
     }
     #[test]
     fn drive_save_sort_opens_persisted_sort() {
