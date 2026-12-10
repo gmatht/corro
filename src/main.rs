@@ -1453,6 +1453,16 @@ fn load_workbook_for_export(path: &std::path::Path) -> Result<corro::ops::Workbo
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+/// A buffered file for a streaming export, or a clear error.
+fn export_writer(
+    path: &std::path::Path,
+    what: &str,
+) -> Result<std::io::BufWriter<std::fs::File>, String> {
+    let file = std::fs::File::create(path)
+        .map_err(|e| format!("failed to create {what} export {}: {e}", path.display()))?;
+    Ok(std::io::BufWriter::with_capacity(1 << 20, file))
+}
+
 fn export_workbook_to_path(
     workbook: &corro::ops::WorkbookState,
     path: &std::path::Path,
@@ -1462,33 +1472,35 @@ fn export_workbook_to_path(
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    match ext.as_str() {
+    let result = match ext.as_str() {
+        // Stream the delimited exports. Holding the whole output in a `Vec`
+        // doubled the peak on a large sheet (a 4 GB CSV became a 4 GB buffer).
         "tsv" => {
-            let mut buf = Vec::new();
+            let mut out = export_writer(path, "TSV")?;
             corro::export::export_tsv_with_options(
                 &workbook.active_sheet().grid,
-                &mut buf,
+                &mut out,
                 &corro::export::DelimitedExportOptions::default(),
             );
-            std::fs::write(path, buf).map_err(|e| format!("failed to write TSV: {e}"))
+            std::io::Write::flush(&mut out).map_err(|e| format!("failed to write TSV: {e}"))
         }
         "csv" => {
-            let mut buf = Vec::new();
+            let mut out = export_writer(path, "CSV")?;
             corro::export::export_csv_with_options(
                 &workbook.active_sheet().grid,
-                &mut buf,
+                &mut out,
                 &corro::export::DelimitedExportOptions::default(),
             );
-            std::fs::write(path, buf).map_err(|e| format!("failed to write CSV: {e}"))
+            std::io::Write::flush(&mut out).map_err(|e| format!("failed to write CSV: {e}"))
         }
         "txt" | "ascii" => {
-            let mut buf = Vec::new();
+            let mut out = export_writer(path, "ASCII text")?;
             corro::export::export_ascii_table_with_options(
                 &workbook.active_sheet().grid,
-                &mut buf,
+                &mut out,
                 &corro::export::AsciiTableOptions::default(),
             );
-            std::fs::write(path, buf).map_err(|e| format!("failed to write ASCII text: {e}"))
+            std::io::Write::flush(&mut out).map_err(|e| format!("failed to write ASCII text: {e}"))
         }
         "ods" => {
             let ods_options = corro::export::DelimitedExportOptions {
@@ -1506,7 +1518,15 @@ fn export_workbook_to_path(
             "unsupported export extension: {} (expected .tsv, .csv, .txt, .ascii, .ods)",
             if ext.is_empty() { "<none>" } else { ext.as_str() }
         )),
+    };
+    if std::env::var_os("CORRO_STORE_STATS").is_some() {
+        // stdout, not stderr: the app sends stderr to its debug log.
+        println!(
+            "corro store: {}",
+            workbook.active_sheet().grid.store_stats()
+        );
     }
+    result
 }
 
 #[cfg(test)]
