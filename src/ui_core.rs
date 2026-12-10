@@ -2219,7 +2219,9 @@ pub(crate) fn tsv_effective_unformatted_string(grid: &Grid, r: usize, c: usize) 
         None
     };
     let left_margin_agg = main_row_idx.and_then(|mri| left_margin_agg_func(grid, mri));
-    let left_margin_block_start = main_row_idx.map(|mri| row_total_block_start(grid, mri));
+    // The block start walks every earlier row, so find it only for a row that
+    // really sits in a left-margin aggregate block. Doing it for every cell
+    // made TSV/CSV export quadratic in rows (ALGORITHMS.md §2.4).
 
     if let Some(func) = footer_agg {
         if right_col_agg.is_some() {
@@ -2246,9 +2248,8 @@ pub(crate) fn tsv_effective_unformatted_string(grid: &Grid, r: usize, c: usize) 
             tsv_footer_key_subtotal_computed(grid, &cell_addr, func)
                 .unwrap_or_else(|| cell_effective_display(grid, &cell_addr))
         }
-    } else if let (Some(func), Some(block_start), Some(main_row)) =
-        (left_margin_agg, left_margin_block_start, main_row_idx)
-    {
+    } else if let (Some(func), Some(main_row)) = (left_margin_agg, main_row_idx) {
+        let block_start = row_total_block_start(grid, main_row);
         if c >= lm && c < lm + mc {
             if right_col_agg.is_some() {
                 let data_cols = data_main_col_count(grid);

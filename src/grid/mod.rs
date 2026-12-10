@@ -331,6 +331,26 @@ pub trait GridImpl {
         }
     }
 
+    /// Header-band cells in one global column, ordered by internal header row.
+    ///
+    /// Callers that need a column's header labels only (e.g. the column
+    /// aggregate key) must not scan every stored cell per call: that made
+    /// TSV/CSV export O(cells²) (ALGORITHMS.md §2.4). Default: filter the
+    /// whole scan; `Grid` reads its header map alone.
+    fn header_cells_in_col(&self, global_col: usize) -> Vec<(u32, String)> {
+        let main_cols = self.main_cols();
+        let mut v: Vec<(u32, String)> = Vec::new();
+        self.for_each_nonempty(&mut |addr, val| {
+            if let CellAddr::Header { row, col } = addr {
+                if col.to_global(main_cols) == global_col {
+                    v.push((*row, val.to_string()));
+                }
+            }
+        });
+        v.sort_unstable_by_key(|(row, _)| *row);
+        v
+    }
+
     /// Occupied-row summary without per-row full scans (ALGORITHMS.md §2.4).
     /// Default: derived by scanning; `Grid` serves it from its index.
     fn content_summary(&self) -> GridContentSummary {
@@ -660,6 +680,12 @@ impl GridBox {
 
     pub fn for_each_nonempty(&self, f: &mut dyn FnMut(&CellAddr, &str)) {
         self.inner.for_each_nonempty(f)
+    }
+
+    /// Header-band cells in one global column, ordered by internal header row.
+    /// See [`GridImpl::header_cells_in_col`].
+    pub fn header_cells_in_col(&self, global_col: usize) -> Vec<(u32, String)> {
+        self.inner.header_cells_in_col(global_col)
     }
 
     pub fn content_summary(&self) -> GridContentSummary {
@@ -2358,6 +2384,17 @@ impl GridImpl for Grid {
             v.push((*addr, val.to_string()));
         });
         Box::new(v.into_iter())
+    }
+
+    fn header_cells_in_col(&self, global_col: usize) -> Vec<(u32, String)> {
+        // The header map is keyed by (row, ColumnAddr), so a filtered walk is
+        // already ordered by row — the same order the old sort produced.
+        let main_cols = self.main_cols();
+        self.header
+            .iter()
+            .filter(|((_row, col), _)| col.to_global(main_cols) == global_col)
+            .map(|(&(row, _col), val)| (row, val.clone()))
+            .collect()
     }
 
     fn for_each_nonempty(&self, f: &mut dyn FnMut(&CellAddr, &str)) {

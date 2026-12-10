@@ -67,21 +67,15 @@ pub(crate) fn footer_special_col_aggregate(
 
 // Internal helpers kept private to this module
 pub(crate) fn right_col_agg_func(grid: &Grid, global_col: usize) -> Option<AggFunc> {
-    let main_cols = grid.main_cols();
-    let mut labels: Vec<(u32, String)> = grid
-        .iter_nonempty()
-        .filter_map(|(addr, val)| match addr {
-            CellAddr::Header { row, col } if col.to_global(main_cols) == global_col => Some((row, val)),
-            _ => None,
-        })
-        .collect();
-    labels.sort_unstable_by_key(|(row, _)| *row);
-    for (_, val) in labels {
-        if let Some(f) = crate::ops::margin_key_agg_func(&val) {
-            return Some(f);
-        }
-    }
-    None
+    // Only the header band names a column aggregate (`MAX`, `=TOTAL`, …).
+    // Read that column's header cells alone: `tsv_effective_unformatted_string`
+    // calls this for every exported cell, and the old whole-grid
+    // `iter_nonempty` scan made TSV/CSV export quadratic in rows
+    // (ALGORITHMS.md §2.4). Rows arrive top first, so the first aggregate key
+    // wins — the rule the previous sort-then-scan applied.
+    grid.header_cells_in_col(global_col)
+        .into_iter()
+        .find_map(|(_row, val)| crate::ops::margin_key_agg_func(&val))
 }
 
 pub(crate) fn left_margin_agg_func(grid: &Grid, main_row: u32) -> Option<AggFunc> {

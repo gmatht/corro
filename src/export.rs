@@ -770,18 +770,12 @@ fn aggregate_formula_name(raw: &str) -> Option<&'static str> {
 }
 
 fn right_margin_aggregate_formula_name(grid: &Grid, global_col: usize) -> Option<&'static str> {
-    let main_cols = grid.main_cols();
-    let mut labels: Vec<(u32, String)> = grid
-        .iter_nonempty()
-        .filter_map(|(addr, val)| match addr {
-            CellAddr::Header { row, col } if col.to_global(main_cols) == global_col => Some((row, val)),
-            _ => None,
-        })
-        .collect();
-    labels.sort_unstable_by_key(|(row, _)| *row);
-    labels
+    // Same rule as `agg::helpers::right_col_agg_func`: header cells of this
+    // column only, top row first. A whole-grid scan here ran once per exported
+    // cell in Generic mode (ALGORITHMS.md §2.4).
+    grid.header_cells_in_col(global_col)
         .into_iter()
-        .find_map(|(_, val)| aggregate_formula_name(&val))
+        .find_map(|(_row, val)| aggregate_formula_name(&val))
 }
 
 fn main_row_aggregate_formula_name(grid: &Grid, main_row: usize) -> Option<&'static str> {
