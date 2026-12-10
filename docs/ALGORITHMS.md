@@ -273,7 +273,7 @@ borrowed access).
    The per-write `resize_header_footer_width` retain scans in `set` were
    removed outright (proven no-ops: stored header/footer cells always
    satisfy the predicate). The remaining per-write `O(R)` scan is gone too:
-   a `col_content_widths` index (global col → width → count) is maintained
+   a `col_content_widths` index ((global col, width) → count) is maintained
    incrementally in `set` (overwrite adjusts both buckets, so narrowing
    writes shrink the max correctly) and read in `O(log W)` by
    `content_width_for_column`/`auto_fit_column`, with byte-identical results

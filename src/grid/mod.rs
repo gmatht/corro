@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1024,6 +1024,7 @@ impl Grid {
         value.chars().count() + 1
     }
 
+    /// One counter per (global column, display width) pair.
     fn width_inc(map: &mut BTreeMap<(usize, usize), usize>, col: usize, w: usize) {
         *map.entry((col, w)).or_insert(0) += 1;
     }
@@ -3273,12 +3274,12 @@ mod tests {
                 "width mismatch at global col {c}"
             );
         }
-        // Bucket totals must equal stored-cell counts exactly.
-        let bucketed: usize = g.col_content_widths.values().sum();
+        // Counter totals must equal stored-cell counts exactly.
+        let indexed: usize = g.col_content_widths.values().sum();
         assert_eq!(
-            bucketed,
+            indexed,
             g.main_cells.len() + g.left.len() + g.right.len() + g.header.len() + g.footer.len(),
-            "width buckets disagree with stored cells"
+            "width counters disagree with stored cells"
         );
     }
 
