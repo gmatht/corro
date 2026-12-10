@@ -360,31 +360,46 @@ pub trait GridImpl {
     /// Default: derived by scanning; `Grid` serves it from its index.
     fn content_summary(&self) -> GridContentSummary {
         let mut summary = GridContentSummary::default();
-        let mut all = BTreeSet::new();
-        let mut main_right = BTreeSet::new();
+        // One pass over the rows, pushing each row once: the stores visit rows
+        // in ascending order, so a row that repeats the last one is a duplicate.
+        // A Vec then costs 8 B a row where the old BTreeSet cost about 50 B.
+        let mut last: Option<usize> = None;
         self.for_each_nonempty(&mut |addr, _| {
-            match addr {
-                CellAddr::Header { row, .. } => summary.header_rows.push(*row),
-                CellAddr::Footer { row, .. } => summary.footer_rows.push(*row),
-                CellAddr::Main { row, .. } => {
-                    all.insert(*row as usize);
-                    main_right.insert(*row as usize);
+            let (row, all, main_right) = match addr {
+                CellAddr::Header { row, .. } => {
+                    summary.header_rows.push(*row);
+                    return;
                 }
-                CellAddr::Left { row, .. } => {
-                    all.insert(*row as usize);
+                CellAddr::Footer { row, .. } => {
+                    summary.footer_rows.push(*row);
+                    return;
                 }
-                CellAddr::Right { row, .. } => {
-                    all.insert(*row as usize);
-                    main_right.insert(*row as usize);
-                }
+                CellAddr::Main { row, .. } => (*row as usize, true, true),
+                CellAddr::Left { row, .. } => (*row as usize, true, false),
+                CellAddr::Right { row, .. } => (*row as usize, true, true),
+            };
+            if last == Some(row) {
+                return;
+            }
+            last = Some(row);
+            if all {
+                summary.main_rows_all.push(row);
+            }
+            if main_right {
+                summary.main_rows_main_right.push(row);
             }
         });
-        summary.header_rows.sort_unstable();
-        summary.header_rows.dedup();
-        summary.footer_rows.sort_unstable();
-        summary.footer_rows.dedup();
-        summary.main_rows_all = all.into_iter().collect();
-        summary.main_rows_main_right = main_right.into_iter().collect();
+        for v in [
+            &mut summary.header_rows,
+            &mut summary.footer_rows,
+        ] {
+            v.sort_unstable();
+            v.dedup();
+        }
+        for v in [&mut summary.main_rows_all, &mut summary.main_rows_main_right] {
+            v.sort_unstable();
+            v.dedup();
+        }
         summary
     }
 
@@ -1295,27 +1310,29 @@ impl Grid {
     pub fn content_summary(&self) -> GridContentSummary {
         let header_rows: Vec<u32> = self.header_row_counts.keys().copied().collect();
         let footer_rows: Vec<u32> = self.footer_row_counts.keys().copied().collect();
-        let mut all: BTreeSet<usize> = BTreeSet::new();
-        let mut main_right: BTreeSet<usize> = BTreeSet::new();
-        for &r in self
+        // The counts are indexed by row, so one pass over them gives each row
+        // once; sorting the flat lists is cheaper than a set of every row.
+        let mut all: Vec<usize> = self
             .main_row_counts
             .keys()
             .chain(self.left_row_counts.keys())
             .chain(self.right_row_counts.keys())
-        {
-            all.insert(r as usize);
-        }
-        for &r in self
+            .map(|&r| r as usize)
+            .collect();
+        all.sort_unstable();
+        all.dedup();
+        let mut main_right: Vec<usize> = self
             .main_row_counts
             .keys()
             .chain(self.right_row_counts.keys())
-        {
-            main_right.insert(r as usize);
-        }
+            .map(|&r| r as usize)
+            .collect();
+        main_right.sort_unstable();
+        main_right.dedup();
         GridContentSummary {
             header_rows,
-            main_rows_all: all.into_iter().collect(),
-            main_rows_main_right: main_right.into_iter().collect(),
+            main_rows_all: all,
+            main_rows_main_right: main_right,
             footer_rows,
         }
     }
