@@ -1156,12 +1156,18 @@ impl Grid {
         self.header_col_counts.clear();
         self.footer_row_counts.clear();
         self.footer_col_counts.clear();
-        let mut main_coords: Vec<(u32, u32)> = Vec::new();
-        self.main.for_each(&mut |r, c, _| main_coords.push((r, c)));
-        for (r, c) in main_coords {
-            Self::occ_inc(&mut self.main_row_counts, r);
-            Self::occ_inc(&mut self.main_col_counts, c);
-        }
+        // Count the cells straight into the two maps. Collecting one (row, col)
+        // pair per cell first cost 8 B a cell: on a 4 GiB sheet that was a
+        // 3.8 GB list, and on a 32-bit build it asked for more than one `Vec`
+        // can hold (`capacity overflow`) at the end of the import.
+        let mut row_counts = std::mem::take(&mut self.main_row_counts);
+        let mut col_counts = std::mem::take(&mut self.main_col_counts);
+        self.main.for_each(&mut |r, c, _| {
+            Self::occ_inc(&mut row_counts, r);
+            Self::occ_inc(&mut col_counts, c);
+        });
+        self.main_row_counts = row_counts;
+        self.main_col_counts = col_counts;
         for &(r, mc) in self.left.keys() {
             Self::occ_inc(&mut self.left_row_counts, r);
             Self::occ_inc(&mut self.left_col_counts, mc);
