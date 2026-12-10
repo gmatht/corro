@@ -2,7 +2,6 @@
 
 use crate::formula;
 use crate::grid::{CellAddr, ColumnAddr, GridBox as Grid, GridContentSummary, FOOTER_ROWS, HEADER_ROWS, MARGIN_COLS};
-use std::collections::HashSet;
 use std::io::Write;
 use zip::write::FileOptions;
 
@@ -1049,6 +1048,8 @@ pub fn export_cell_text(
     }
 }
 
+
+
 fn needs_csv_quoting(s: &str, delim: char) -> bool {
     s.contains(delim) || s.contains('"') || s.contains('\n') || s.contains('\r')
 }
@@ -1087,10 +1088,6 @@ fn delimited_table_col_span_and_rows(
     // same predicate the per-row scans evaluated.
     let summary = grid.content_summary();
     let main_spans = main_row_index_bounds_for_export(&summary);
-    let header_set: HashSet<u32> = summary.header_rows.iter().copied().collect();
-    let main_right_set: HashSet<usize> =
-        summary.main_rows_main_right.iter().copied().collect();
-    let footer_set: HashSet<u32> = summary.footer_rows.iter().copied().collect();
 
     // For delimited export we prefer rows that matter to the main data block and
     // file consumers: header rows, main rows that have main/right content, and
@@ -1100,13 +1097,14 @@ fn delimited_table_col_span_and_rows(
     // forces them to exist.
     let mut rows: Vec<usize> = Vec::new();
     for r in row_order(grid, &summary, total_rows) {
-        let include = if r < hr {
-            // header band: row_order only emits header rows that have cells.
-            header_set.contains(&(r as u32))
-        } else if r < hr + mr {
-            // main band: include if any Main or Right cell exists for this main row
+        // `row_order` emits only header and footer rows that have cells; a main
+        // row needs its own test. The sorted row list answers it by binary
+        // search, so no set of every row is built.
+        let include = if r < hr || r >= hr + mr {
+            true
+        } else {
             let main_row = r - hr;
-            let mut include = main_right_set.contains(&main_row);
+            let mut include = summary.main_rows_main_right.binary_search(&main_row).is_ok();
             // If not present but the main spans force inclusion, include it.
             if !include {
                 if let Some((mmin, mmax)) = main_spans {
@@ -1129,10 +1127,6 @@ fn delimited_table_col_span_and_rows(
                 }
             }
             include
-        } else {
-            // footer band: row_order only emits footer rows that have cells.
-            let fr_idx = (r - hr - mr) as u32;
-            footer_set.contains(&fr_idx)
         };
         if include {
             rows.push(r);
@@ -1181,7 +1175,6 @@ fn export_delimited(
     // but always include the full main block: the last main column can hold fill/spill
     // output without a `main_cells` key, so `logical_col_has_content` may be false.
     let (col_start, col_end, rows) = delimited_table_col_span_and_rows(grid, options);
-
     if include_headers {
         if include_margins {
             if row_key_col {
