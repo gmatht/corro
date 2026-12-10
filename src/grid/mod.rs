@@ -887,12 +887,17 @@ pub struct Grid {
     /// `set`, recounted after bulk drops; moves never change it.
     formula_cell_count: usize,
     // --- Per-column content-width index (ALGORITHMS.md §2.2) ---
-    /// Global column → display-width (`chars + 1`) → stored-cell count.
+    /// (global column, display width (`chars + 1`)) → stored-cell count.
     /// Lets `auto_fit_column`/`content_width_for_column` read the max in
     /// `O(log W)` instead of scanning the column in `O(R)`. Maintained
     /// incrementally in `set`, rebuilt when global-column identities shift
     /// (main-width resize/grow, column moves) or bulk drops happen.
-    col_content_widths: BTreeMap<usize, BTreeMap<usize, usize>>,
+    ///
+    /// P32L64: this was a map of maps. Cloning that nested value produced a
+    /// bucket header the drop glue misread, so a preview clone of the grid
+    /// crashed when it was dropped. One flat map keeps the same information
+    /// and clones like every other map here.
+    col_content_widths: BTreeMap<(usize, usize), usize>,
     // --- Batched auto-fit deferral ---
     /// Nesting depth of auto-fit suspension (see `suspend_auto_fit`).
     auto_fit_suspend: u32,
@@ -1019,26 +1024,21 @@ impl Grid {
         value.chars().count() + 1
     }
 
-    fn width_inc(map: &mut BTreeMap<usize, BTreeMap<usize, usize>>, col: usize, w: usize) {
-        *map.entry(col).or_default().entry(w).or_insert(0) += 1;
+    fn width_inc(map: &mut BTreeMap<(usize, usize), usize>, col: usize, w: usize) {
+        *map.entry((col, w)).or_insert(0) += 1;
     }
 
-    fn width_dec(map: &mut BTreeMap<usize, BTreeMap<usize, usize>>, col: usize, w: usize) {
-        if let Some(buckets) = map.get_mut(&col) {
-            if let Some(cnt) = buckets.get_mut(&w) {
-                *cnt -= 1;
-                if *cnt == 0 {
-                    buckets.remove(&w);
-                }
-            }
-            if buckets.is_empty() {
-                map.remove(&col);
+    fn width_dec(map: &mut BTreeMap<(usize, usize), usize>, col: usize, w: usize) {
+        if let Some(cnt) = map.get_mut(&(col, w)) {
+            *cnt -= 1;
+            if *cnt == 0 {
+                map.remove(&(col, w));
             }
         }
     }
 
     fn width_replace(
-        map: &mut BTreeMap<usize, BTreeMap<usize, usize>>,
+        map: &mut BTreeMap<(usize, usize), usize>,
         col: usize,
         old_w: usize,
         new_w: usize,
@@ -1646,9 +1646,9 @@ impl Grid {
     /// contributing `chars + 1`, floored at 4, `None` when empty.
     pub fn content_width_for_column(&self, global_col: usize) -> Option<usize> {
         self.col_content_widths
-            .get(&global_col)
-            .and_then(|buckets| buckets.keys().next_back().copied())
-            .map(|maxw| maxw.max(4))
+            .range((global_col, 0)..=(global_col, usize::MAX))
+            .next_back()
+            .map(|(&(_col, maxw), _)| maxw.max(4))
     }
 
     pub fn auto_fit_column(&mut self, global_col: usize) {
@@ -3274,11 +3274,7 @@ mod tests {
             );
         }
         // Bucket totals must equal stored-cell counts exactly.
-        let bucketed: usize = g
-            .col_content_widths
-            .values()
-            .map(|m| m.values().sum::<usize>())
-            .sum();
+        let bucketed: usize = g.col_content_widths.values().sum();
         assert_eq!(
             bucketed,
             g.main_cells.len() + g.left.len() + g.right.len() + g.header.len() + g.footer.len(),
