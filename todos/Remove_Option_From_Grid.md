@@ -191,3 +191,20 @@ if !val.is_empty() {
 ```
 
 End
+
+---
+
+## Status: Phase 3 storage landed (main region)
+
+`Grid.main_cells` is gone. `Grid.main` is now `MainStore`
+(`src/grid/mainstore.rs`): one 1-byte tag plus one 8-byte word per cell, in
+256-row x 8-column chunks that are a sorted small vector until half full and a
+dense 2048-slot block after that. Values of 1..8 bytes live inline in the word;
+longer text goes to a byte arena (offset + length in the word). The dense
+blocks come from `src/grid/store.rs`, a safe `u32`-indexed store of
+8-byte-aligned slots (just under 32 GiB) whose base is a `u64`, so a P32L64
+build can keep it above 4 GiB. `Grid::get` returns `Option<CellStr>`, a small
+owned copy, because no 4-byte pointer can name a cell above 4 GiB.
+
+Not done here: the arena is append-only (an updated long value leaves dead
+bytes), and a cell over 4 GiB of text falls back to the escape map.

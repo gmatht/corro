@@ -8,10 +8,70 @@
 
 ## 1. Storage model (what is appropriate today)
 
-- The sheet is **sparse**: `Grid.main_cells: HashMap<(u32,u32), String>`,
-  plus `left: HashMap<(u32, MarginIndex), String>`,
-  `right: …`, `header/footer: HashMap<(u32, ColumnAddr), String>`
-  (`src/grid/mod.rs`, `struct Grid`). Absent key = empty.
+- The sheet is **sparse**: `Grid.main: MainStore`, plus
+  `left: BTreeMap<(u32, MarginIndex), String>`,
+  `right: …`, `header/footer: BTreeMap<(u32, ColumnAddr), String>`
+  (`src/grid/mod.rs`, `struct Grid`). Absent slot = empty.
+- **Main cell store** (`src/grid/mainstore.rs`): one 1-byte tag plus one
+  8-byte word per cell (9 bytes), in chunks of 256 rows by 8 columns. A chunk
+  is a sorted small vector until it is half full, then a dense 2048-slot
+  block. Tags 1..=8 mean inline text of that length (`12345678` costs one
+  word, no heap block); tag 9 is text in an append-only byte arena
+  (`offset | length << 32`); tag 11 is a rare escape.
+  Reads copy the value into a `CellStr` (32 bytes inline, heap above that), so
+  no Rust reference ever points into a slot.
+- The dense blocks come from `src/grid/store.rs`: a safe, `u32`-indexed store
+  of 8-byte-aligned slots (at most `(2^32-1)*8` bytes, just under 32 GiB), with
+  the base held as a `u64`. On a P32L64 build that base can be above 4 GiB and
+  the LP64 half (`bench/corrop32/himem-lp64.c`) maps it; a slot is then one
+  `mov` with the 64-bit address in a register (the x32 ABI keeps 64-bit
+  registers), so no call crosses the boundary. The public API never creates a
+  pointer into the mapping.
+- **P32L64 high window.** `lowstart --store-gap=MiB` reserves a PROT_NONE
+  window at `0x110000000` (4.25 GiB) and then reserves every other gap above
+  4 GiB, so the loader and glibc still land low. The run sets
+  `CORRO_STORE_HIMEM=base:size` (run.sh: `0x110000000:0x800000000`, 32 GiB);
+  `Store` carves its 8 MiB regions from that window with `MAP_FIXED`, but only
+  after `/proc/self/maps` confirms the range is the launcher's no-access
+  reservation (`bench/corrop32/himem-lp64.c`). Without the flag or the env,
+  regions are mapped anywhere; if that fails too, chunks stay sparse. The CLI
+  prints the result with `CORRO_STORE_STATS=1` (stdout).
+
+Measured with `corro FILE --export OUT` on the 8-column, 72-byte-row CSV
+(`bench/corrop32/bench4g/gen.py`); every output was byte-identical to the old
+build at 50, 200 and 280 MiB, and the p32 build's 280 MiB output matched the
+x64 build's byte for byte.
+
+| CSV | x64 before | x64 now | p32 before | p32 now (high window) |
+|---|---|---|---|---|
+| 50 MiB | 19 s / 665 MB | 15 s / 168 MB | 16 s / 645 MB | 15 s / 152 MB |
+| 200 MiB | 121 s / 2.6 GB | 79 s / 660 MB | not run | not run |
+| 280 MiB | 188 s / 3.7 GB | 127 s / 923 MB | failed: 512 MB allocation, 3.41 GB | 82 s / 673 MB |
+| 4 GiB | not run (needs about 50 GB) | 28 min / 13.5 GB peak | — | — |
+
+On p32 at 280 MiB the store reported `cells=32622360 slot_bytes=293603328
+mapped_bytes=301989888 base=0x110000000 base_above_4gib=true`: 9.00 bytes per
+cell of dense slots, mapped from a window whose base is above 4 GiB. The same
+binary with an unusable window reported `slot_bytes=0 base=0x0` and 935 MB RSS
+(121 s), which is the sparse fallback at about 16 B/cell; both exports were
+byte-identical to the x64 one. The high window is faster than the sparse
+fallback, and p32 is close to x64, because a slot costs one `mov` and no call.
+
+The default p32 path is one `mov` per slot. `CORRO_STORE_ACCESS=cache`
+selects the other path, which copies each 8 MiB region into a local buffer and
+works from that; it is kept for comparison, not as the default. Measured on the
+same p32 binary, both exports byte-identical to x64:
+
+| 280 MiB CSV, p32 | time | RSS |
+|---|---|---|
+| one `mov` per slot (default) | 77 s, then 81 s | 648 MB |
+| region copy (`cache`) | 89 s, then 126 s | 672 MB |
+
+The 4 GiB load works. Its 13.5 GB peak is above the 8 GB the plan hoped for:
+the slots are 4.3 GB and the per-row occupancy map about 1.7 GB, and the rest
+is allocator high-water from the import. The p32 build still runs under
+`lowstart --reserve-high`, so its store cannot map above 4 GiB there and its
+chunks stay sparse (16 B/cell); that is why p32 is slower at 50 MiB.
 - That is the **right** choice for an unbounded logical sheet
   (`HEADER_ROWS = FOOTER_ROWS = 999_999_999`, `MARGIN_COLS = 702`,
   `total_cols() = 1404 + main_cols`): a dense `Vec<Vec<…>>` would be
