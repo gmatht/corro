@@ -1122,13 +1122,14 @@ impl Grid {
                 Self::display_width(val),
             );
         }
-        let mut main_widths: Vec<(usize, usize)> = Vec::new();
+        // Count the main cells straight into the index. Collecting one
+        // (col, width) pair per cell first cost 16 B a cell for nothing: on a
+        // 4 GiB sheet that was a 7 GB spike at the end of the import.
+        let mut widths = std::mem::take(&mut self.col_content_widths);
         self.main.for_each(&mut |_r, c, val| {
-            main_widths.push((MARGIN_COLS + c as usize, Self::display_width(val)));
+            Self::width_inc(&mut widths, MARGIN_COLS + c as usize, Self::display_width(val));
         });
-        for (col, w) in main_widths {
-            Self::width_inc(&mut self.col_content_widths, col, w);
-        }
+        self.col_content_widths = widths;
         for (&(_r, mc_idx), val) in &self.left {
             Self::width_inc(&mut self.col_content_widths, mc_idx, Self::display_width(val));
         }
