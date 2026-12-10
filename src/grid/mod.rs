@@ -9,6 +9,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::formula::{is_formula, parse_numeric_or_date_literal, Number};
 
+pub mod mainstore;
+pub mod store;
+pub use mainstore::CellStr;
+use mainstore::MainStore;
+
 pub const HEADER_ROWS: usize = 999_999_999;
 pub const FOOTER_ROWS: usize = 999_999_999;
 /// Number of margin columns on each side. Expanded to support multi-letter
@@ -407,6 +412,12 @@ pub trait GridImpl {
         n
     }
 
+    /// Cell-store accounting, for the CLI diagnostic. Empty if the
+    /// implementation has no store of its own.
+    fn store_stats(&self) -> String {
+        String::new()
+    }
+
     /// Stored formula-cell count, O(1) where indexed (ALGORITHMS.md §2.5).
     /// Same predicate `refresh_spills` scans for.
     fn formula_cell_count(&self) -> usize {
@@ -708,6 +719,11 @@ impl GridBox {
         self.inner.stored_main_count()
     }
 
+    /// Cell-store accounting (see `Grid::store_stats`).
+    pub fn store_stats(&self) -> String {
+        self.inner.store_stats()
+    }
+
     pub fn formula_cell_count(&self) -> usize {
         self.inner.formula_cell_count()
     }
@@ -836,8 +852,10 @@ struct SortCache {
 /// Spill followers/errors are intentionally *not* counted as content.
 #[derive(Clone, Debug)]
 pub struct Grid {
-    /// Main cells; absent key = empty.
-    pub main_cells: BTreeMap<(u32, u32), String>,
+    /// Main cells: a 1-byte tag and an 8-byte word each, in chunks. Absent
+    /// slot = empty. Reads copy the text out, because a store above 4 GiB in a
+    /// P32L64 build has no pointer that could name a cell.
+    pub(crate) main: MainStore,
     /// Logical main size: at least 1×1; grows with data/cursor.
     pub extent_main_rows: u32,
     pub extent_main_cols: u32,
@@ -914,7 +932,7 @@ pub struct Grid {
 /// revision counters and sort caches are intentionally excluded.
 impl PartialEq for Grid {
     fn eq(&self, other: &Self) -> bool {
-        self.main_cells == other.main_cells
+        self.main.equals(&other.main)
             && self.extent_main_rows == other.extent_main_rows
             && self.extent_main_cols == other.extent_main_cols
             && self.left == other.left
@@ -948,7 +966,7 @@ impl Default for Grid {
 impl Grid {
     pub fn new(main_rows: u32, main_cols: u32) -> Self {
         let g = Grid {
-            main_cells: BTreeMap::new(),
+            main: MainStore::new(),
             extent_main_rows: main_rows.max(1),
             extent_main_cols: main_cols.max(1),
             left: BTreeMap::new(),
@@ -1067,9 +1085,9 @@ impl Grid {
     /// drops that bypass `set` (`set_main_size` retains, `clear_cells`).
     fn recount_formulas(&mut self) {
         let mut n = 0usize;
-        for val in self.main_cells.values() {
+        self.main.for_each(&mut |_, _, val| {
             n += is_formula(val) as usize;
-        }
+        });
         for val in self.left.values() {
             n += is_formula(val) as usize;
         }
@@ -1104,12 +1122,12 @@ impl Grid {
                 Self::display_width(val),
             );
         }
-        for (&(_r, c), val) in &self.main_cells {
-            Self::width_inc(
-                &mut self.col_content_widths,
-                MARGIN_COLS + c as usize,
-                Self::display_width(val),
-            );
+        let mut main_widths: Vec<(usize, usize)> = Vec::new();
+        self.main.for_each(&mut |_r, c, val| {
+            main_widths.push((MARGIN_COLS + c as usize, Self::display_width(val)));
+        });
+        for (col, w) in main_widths {
+            Self::width_inc(&mut self.col_content_widths, col, w);
         }
         for (&(_r, mc_idx), val) in &self.left {
             Self::width_inc(&mut self.col_content_widths, mc_idx, Self::display_width(val));
@@ -1137,7 +1155,9 @@ impl Grid {
         self.header_col_counts.clear();
         self.footer_row_counts.clear();
         self.footer_col_counts.clear();
-        for &(r, c) in self.main_cells.keys() {
+        let mut main_coords: Vec<(u32, u32)> = Vec::new();
+        self.main.for_each(&mut |r, c, _| main_coords.push((r, c)));
+        for (r, c) in main_coords {
             Self::occ_inc(&mut self.main_row_counts, r);
             Self::occ_inc(&mut self.main_col_counts, c);
         }
@@ -1162,7 +1182,26 @@ impl Grid {
     /// Number of stored main cells (spills excluded). O(1); used to decide
     /// between dense and sparse range iteration (ALGORITHMS.md §2.6).
     pub fn stored_main_count(&self) -> usize {
-        self.main_cells.len()
+        self.main.len()
+    }
+
+    /// One line of cell-store accounting: cells, dense slot bytes, mapped
+    /// bytes, and the store's 64-bit base. On a P32L64 run with a store window
+    /// the base is above 4 GiB, which proves the slots are served from high
+    /// memory. The CLI prints this when `CORRO_STORE_STATS` is set.
+    pub fn store_stats(&self) -> String {
+        let base = self.main.store_base();
+        let line = format!(
+            "cells={} slot_bytes={} mapped_bytes={} base=0x{:x} base_above_4gib={}",
+            self.main.len(),
+            self.main.slot_bytes(),
+            self.main.mapped_bytes(),
+            base,
+            base > 0x1_0000_0000
+        );
+        #[cfg(p32l64)]
+        let line = format!("{} access={}", line, crate::grid::store::access_mode());
+        line
     }
 
     /// Build the evaluation plan for one main-range scan (ALGORITHMS.md §2.6).
@@ -1171,10 +1210,14 @@ impl Grid {
     /// the stored count (see `stored_main_count`), bounding the overhead.
     pub fn main_range_eval_plan(&self, range: &MainRange) -> MainRangeEvalPlan {
         let mut coords: BTreeSet<(u32, u32)> = BTreeSet::new();
-        for &(r, c) in self.main_cells.keys() {
+        let mut in_range: Vec<(u32, u32)> = Vec::new();
+        self.main.for_each(&mut |r, c, _| {
             if range.contains(r, c) {
-                coords.insert((r, c));
+                in_range.push((r, c));
             }
+        });
+        for p in in_range {
+            coords.insert(p);
         }
         for addr in self.spill_followers.keys() {
             if let CellAddr::Main { row, col } = addr {
@@ -1558,8 +1601,8 @@ impl Grid {
         self.remap_formats_for_resize(old_main_cols, new_main_cols);
         self.extent_main_rows = main_rows.max(1) as u32;
         self.extent_main_cols = new_main_cols as u32;
-        self.main_cells
-            .retain(|&(r, c), _| r < self.extent_main_rows && c < self.extent_main_cols);
+        self.main
+            .retain(|r, c| r < self.extent_main_rows && c < self.extent_main_cols);
         self.left.retain(|&(r, _), _| r < self.extent_main_rows);
         self.right.retain(|&(r, _), _| r < self.extent_main_rows);
         self.resize_header_footer_width();
@@ -1874,14 +1917,14 @@ impl Grid {
                         row: *a as u32,
                         col,
                     })
-                    .unwrap_or("");
+                    .unwrap_or_default();
                 let vb = self
                     .get(&CellAddr::Main {
                         row: *b as u32,
                         col,
                     })
-                    .unwrap_or("");
-                let ord = compare_sort_values(va, vb, spec.desc);
+                    .unwrap_or_default();
+                let ord = compare_sort_values(va.as_str(), vb.as_str(), spec.desc);
                 if ord != std::cmp::Ordering::Equal {
                     return ord;
                 }
@@ -1905,20 +1948,28 @@ impl Grid {
             .join(" ")
     }
 
-    pub fn get(&self, addr: &CellAddr) -> Option<&str> {
+    pub fn get(&self, addr: &CellAddr) -> Option<CellStr> {
         if let Some(v) = self.spill_followers.get(addr) {
-            return Some(v.as_str());
+            return Some(CellStr::from(v.as_str()));
         }
         match addr {
-            CellAddr::Header { row, col } => {
-                self.header.get(&(*row, *col)).map(|s| s.as_str())
-            }
-            CellAddr::Footer { row, col } => {
-                self.footer.get(&(*row, *col)).map(|s| s.as_str())
-            }
-            CellAddr::Main { row, col } => self.main_cells.get(&(*row, *col)).map(|s| s.as_str()),
-            CellAddr::Left { col, row } => self.left.get(&(*row, *col)).map(|s| s.as_str()),
-            CellAddr::Right { col, row } => self.right.get(&(*row, *col)).map(|s| s.as_str()),
+            CellAddr::Header { row, col } => self
+                .header
+                .get(&(*row, *col))
+                .map(|s| CellStr::from(s.as_str())),
+            CellAddr::Footer { row, col } => self
+                .footer
+                .get(&(*row, *col))
+                .map(|s| CellStr::from(s.as_str())),
+            CellAddr::Main { row, col } => self.main.get(*row, *col),
+            CellAddr::Left { col, row } => self
+                .left
+                .get(&(*row, *col))
+                .map(|s| CellStr::from(s.as_str())),
+            CellAddr::Right { col, row } => self
+                .right
+                .get(&(*row, *col))
+                .map(|s| CellStr::from(s.as_str())),
         }
     }
 
@@ -2017,7 +2068,7 @@ impl Grid {
                 let gc = MARGIN_COLS + c as usize;
                 if value.is_empty() {
                     // Only shrink when an actual stored main cell was removed.
-                    if let Some(old) = self.main_cells.remove(&(r, c)) {
+                    if let Some(old) = self.main.remove(r, c) {
                         Self::occ_dec(&mut self.main_row_counts, &r);
                         Self::occ_dec(&mut self.main_col_counts, &c);
                         self.note_formula_replace(Some(&old), false);
@@ -2037,7 +2088,7 @@ impl Grid {
                     self.extent_main_cols = self.extent_main_cols.max(c + 1);
                     let w = Self::display_width(&value);
                     let new_is_formula = is_formula(&value);
-                    match self.main_cells.insert((r, c), value) {
+                    match self.main.insert(r, c, &value) {
                         None => {
                             Self::occ_inc(&mut self.main_row_counts, r);
                             Self::occ_inc(&mut self.main_col_counts, c);
@@ -2213,11 +2264,10 @@ impl Grid {
         for (new_pos, &old_r) in order.iter().enumerate() {
             new_pos_of_old[old_r as usize] = new_pos as u32;
         }
-        let mut new_main = BTreeMap::new();
-        for ((r, c), v) in std::mem::take(&mut self.main_cells) {
-            new_main.insert((new_pos_of_old[r as usize], c), v);
+        let cells = self.main.drain();
+        for (r, c, v) in cells {
+            self.main.insert(new_pos_of_old[r as usize], c, &v);
         }
-        self.main_cells = new_main;
 
         let mut new_left = BTreeMap::new();
         for ((r, mc), v) in std::mem::take(&mut self.left) {
@@ -2266,11 +2316,10 @@ impl Grid {
         for (new_pos, &old_c) in order.iter().enumerate() {
             new_pos_of_old[old_c as usize] = new_pos as u32;
         }
-        let mut new_main = BTreeMap::new();
-        for ((r, c), v) in std::mem::take(&mut self.main_cells) {
-            new_main.insert((r, new_pos_of_old[c as usize]), v);
+        let cells = self.main.drain();
+        for (r, c, v) in cells {
+            self.main.insert(r, new_pos_of_old[c as usize], &v);
         }
-        self.main_cells = new_main;
         // Permute main-column occupancy the same way (row counts unaffected).
         let mut next_main_cols = BTreeMap::new();
         for (old_c, cnt) in self.main_col_counts.iter() {
@@ -2408,9 +2457,9 @@ impl GridImpl for Grid {
         for (&(r, col), val) in &self.footer {
             f(&CellAddr::Footer { row: r, col }, val);
         }
-        for (&(r, c), val) in &self.main_cells {
+        self.main.for_each(&mut |r, c, val| {
             f(&CellAddr::Main { row: r, col: c }, val);
-        }
+        });
         for (&(r, mc), val) in &self.left {
             f(&CellAddr::Left { col: mc, row: r }, val);
         }
@@ -2424,7 +2473,7 @@ impl GridImpl for Grid {
     }
 
     fn text(&self, addr: &CellAddr) -> String {
-        self.get(addr).unwrap_or("").to_string()
+        self.get(addr).unwrap_or_default().to_string()
     }
 
     fn set(&mut self, addr: &CellAddr, value: String) {
@@ -2570,7 +2619,7 @@ impl GridImpl for Grid {
     }
 
     fn clear_cells(&mut self) {
-        self.main_cells.clear();
+        self.main = MainStore::new();
         self.left.clear();
         self.right.clear();
         self.main_row_counts.clear();
@@ -2603,6 +2652,10 @@ impl GridImpl for Grid {
 
     fn stored_main_count(&self) -> usize {
         self.stored_main_count()
+    }
+
+    fn store_stats(&self) -> String {
+        Grid::store_stats(self)
     }
 
     fn formula_cell_count(&self) -> usize {
@@ -2783,25 +2836,33 @@ mod tests {
 
         g.set_view_sort_cols(vec![SortSpec { col, desc: false }]);
         let order = g.sorted_main_rows();
-        let values: Vec<&str> = order
+        let values: Vec<String> = order
             .iter()
-            .map(|r| g.get(&CellAddr::Main { row: *r as u32, col: 0 }).unwrap_or(""))
+            .map(|r| {
+                g.get(&CellAddr::Main { row: *r as u32, col: 0 })
+                    .unwrap_or_default()
+                    .to_string()
+            })
             .collect();
         println!("ascending:  {values:?}");
 
         // Documents the current contract: case-SENSITIVE (uppercase first),
         // text before numbers, blanks last.
-        assert_eq!(values, vec!["Apple", "banana", "cherry", "2", "10", ""]);
+        assert_eq!(values.join(","), "Apple,banana,cherry,2,10,");
 
         g.set_view_sort_cols(vec![SortSpec { col, desc: true }]);
         let order = g.sorted_main_rows();
-        let values: Vec<&str> = order
+        let values: Vec<String> = order
             .iter()
-            .map(|r| g.get(&CellAddr::Main { row: *r as u32, col: 0 }).unwrap_or(""))
+            .map(|r| {
+                g.get(&CellAddr::Main { row: *r as u32, col: 0 })
+                    .unwrap_or_default()
+                    .to_string()
+            })
             .collect();
         println!("descending: {values:?}");
         // Blanks still last, and the text/number split inverts.
-        assert_eq!(values.last(), Some(&""));
+        assert_eq!(values.last().map(String::as_str), Some(""));
         let _ = GlobalCol(0);
     }
     use super::*;
@@ -2815,7 +2876,7 @@ mod tests {
         }
         if r < hr + g.extent_main_rows as usize {
             let mru = (r - hr) as u32;
-            return g.main_cells.keys().any(|(row, _)| *row == mru)
+            return g.main.row_has_cells(mru)
                 || g.left.keys().any(|(row, _)| *row == mru)
                 || g.right.keys().any(|(row, _)| *row == mru);
         }
@@ -2842,7 +2903,7 @@ mod tests {
             g.left.keys().any(|(_, mc)| *mc == c)
         } else if c < me {
             let mcc = (c - m) as u32;
-            g.main_cells.keys().any(|(_, col)| *col == mcc)
+            g.main.col_has_cells(mcc)
         } else if c < me + MARGIN_COLS {
             g.right.keys().any(|(_, rc)| *rc == c - me)
         } else {
@@ -2893,12 +2954,12 @@ mod tests {
         // Index totals must equal stored-cell counts exactly.
         assert_eq!(
             g.main_row_counts.values().sum::<usize>(),
-            g.main_cells.len(),
+            g.main.len(),
             "main row counts disagree with stored cells"
         );
         assert_eq!(
             g.main_col_counts.values().sum::<usize>(),
-            g.main_cells.len(),
+            g.main.len(),
             "main col counts disagree with stored cells"
         );
         assert_eq!(
@@ -3025,17 +3086,18 @@ mod tests {
         g.move_main_rows(0, 2, 6);
         assert_occupancy_matches_brute_force(&g);
         // Row 0's "a" moved to row 4; row 5's "b" moved to row 3.
-        assert_eq!(g.get(&CellAddr::Main { row: 4, col: 0 }), Some("a"));
-        assert_eq!(g.get(&CellAddr::Main { row: 3, col: 3 }), Some("b"));
+        assert_eq!(g.get(&CellAddr::Main { row: 4, col: 0 }).as_deref(), Some("a"));
+        assert_eq!(g.get(&CellAddr::Main { row: 3, col: 3 }).as_deref(), Some("b"));
         g.move_main_cols(0, 1, 4);
         assert_occupancy_matches_brute_force(&g);
         // Column order is now [1,2,3,0]: "a" moved 0->3, header Main(2)->Main(1).
-        assert_eq!(g.get(&CellAddr::Main { row: 4, col: 3 }), Some("a"));
+        assert_eq!(g.get(&CellAddr::Main { row: 4, col: 3 }).as_deref(), Some("a"));
         assert_eq!(
             g.get(&CellAddr::Header {
                 row: 2,
                 col: ColumnAddr::Main(1),
-            }),
+            })
+            .as_deref(),
             Some("H")
         );
         g.set_main_size(8, 6);
@@ -3105,7 +3167,7 @@ mod tests {
         let mut batched = Grid::new(3, 2);
         batched.set_many(cells);
         assert_eq!(batched.col_width_overrides, seq.col_width_overrides);
-        assert_eq!(batched.main_cells, seq.main_cells);
+        assert!(batched.main.equals(&seq.main));
         assert_occupancy_matches_brute_force(&batched);
     }
 
@@ -3242,12 +3304,14 @@ mod tests {
             }
         }
         for r in 0..g.main_rows() {
-            let hit = if global_col < MARGIN_COLS {
-                g.left.get(&(r as u32, global_col))
+            let hit: Option<String> = if global_col < MARGIN_COLS {
+                g.left.get(&(r as u32, global_col)).cloned()
             } else if global_col < MARGIN_COLS + mc {
-                g.main_cells.get(&(r as u32, (global_col - MARGIN_COLS) as u32))
+                g.main
+                    .get(r as u32, (global_col - MARGIN_COLS) as u32)
+                    .map(|c| c.to_string())
             } else {
-                g.right.get(&(r as u32, global_col - MARGIN_COLS - mc))
+                g.right.get(&(r as u32, global_col - MARGIN_COLS - mc)).cloned()
             };
             if let Some(val) = hit {
                 if !val.is_empty() {
@@ -3278,7 +3342,7 @@ mod tests {
         let indexed: usize = g.col_content_widths.values().sum();
         assert_eq!(
             indexed,
-            g.main_cells.len() + g.left.len() + g.right.len() + g.header.len() + g.footer.len(),
+            g.main.len() + g.left.len() + g.right.len() + g.header.len() + g.footer.len(),
             "width counters disagree with stored cells"
         );
     }
@@ -3365,9 +3429,9 @@ mod tests {
 
     fn brute_formula_count(g: &Grid) -> usize {
         let mut n = 0usize;
-        for val in g.main_cells.values() {
+        g.main.for_each(&mut |_, _, val| {
             n += is_formula(val) as usize;
-        }
+        });
         for val in g.left.values() {
             n += is_formula(val) as usize;
         }
@@ -3449,10 +3513,10 @@ mod tests {
         g.set(&CellAddr::Main { row: 2, col: 0 }, "c".into());
         g.set(&CellAddr::Main { row: 3, col: 0 }, "d".into());
         g.move_main_rows(0, 2, 4);
-        assert_eq!(g.get(&CellAddr::Main { row: 0, col: 0 }), Some("c"));
-        assert_eq!(g.get(&CellAddr::Main { row: 1, col: 0 }), Some("d"));
-        assert_eq!(g.get(&CellAddr::Main { row: 2, col: 0 }), Some("a"));
-        assert_eq!(g.get(&CellAddr::Main { row: 3, col: 0 }), Some("b"));
+        assert_eq!(g.get(&CellAddr::Main { row: 0, col: 0 }).as_deref(), Some("c"));
+        assert_eq!(g.get(&CellAddr::Main { row: 1, col: 0 }).as_deref(), Some("d"));
+        assert_eq!(g.get(&CellAddr::Main { row: 2, col: 0 }).as_deref(), Some("a"));
+        assert_eq!(g.get(&CellAddr::Main { row: 3, col: 0 }).as_deref(), Some("b"));
     }
 
     #[test]
@@ -3463,10 +3527,10 @@ mod tests {
         g.set(&CellAddr::Main { row: 0, col: 2 }, "c".into());
         g.set(&CellAddr::Main { row: 0, col: 3 }, "d".into());
         g.move_main_cols(0, 2, 4);
-        assert_eq!(g.get(&CellAddr::Main { row: 0, col: 0 }), Some("c"));
-        assert_eq!(g.get(&CellAddr::Main { row: 0, col: 1 }), Some("d"));
-        assert_eq!(g.get(&CellAddr::Main { row: 0, col: 2 }), Some("a"));
-        assert_eq!(g.get(&CellAddr::Main { row: 0, col: 3 }), Some("b"));
+        assert_eq!(g.get(&CellAddr::Main { row: 0, col: 0 }).as_deref(), Some("c"));
+        assert_eq!(g.get(&CellAddr::Main { row: 0, col: 1 }).as_deref(), Some("d"));
+        assert_eq!(g.get(&CellAddr::Main { row: 0, col: 2 }).as_deref(), Some("a"));
+        assert_eq!(g.get(&CellAddr::Main { row: 0, col: 3 }).as_deref(), Some("b"));
     }
 
     #[test]
@@ -3590,8 +3654,8 @@ mod tests {
 
         assert_eq!(g.header.len(), 1);
         assert_eq!(g.footer.len(), 1);
-        assert_eq!(g.get(&header), Some("top"));
-        assert_eq!(g.get(&footer), Some("bottom"));
+        assert_eq!(g.get(&header).as_deref(), Some("top"));
+        assert_eq!(g.get(&footer).as_deref(), Some("bottom"));
         assert!(g.logical_row_has_content(0));
         assert!(g.logical_row_has_content(HEADER_ROWS + g.main_rows() + FOOTER_ROWS - 1));
 
@@ -3744,9 +3808,9 @@ mod tests {
 
         // All three footer rows should be present
         assert_eq!(g.footer.len(), 3);
-        assert_eq!(g.get(&CellAddr::Footer { row: 0, col: ColumnAddr::Main(0) }), Some("a"));
-        assert_eq!(g.get(&CellAddr::Footer { row: 1, col: ColumnAddr::Main(0) }), Some("b"));
-        assert_eq!(g.get(&CellAddr::Footer { row: 2, col: ColumnAddr::Main(0) }), Some("c"));
+        assert_eq!(g.get(&CellAddr::Footer { row: 0, col: ColumnAddr::Main(0) }).as_deref(), Some("a"));
+        assert_eq!(g.get(&CellAddr::Footer { row: 1, col: ColumnAddr::Main(0) }).as_deref(), Some("b"));
+        assert_eq!(g.get(&CellAddr::Footer { row: 2, col: ColumnAddr::Main(0) }).as_deref(), Some("c"));
 
         // Verify that logical_row_has_content works for all footer rows
         let hr = HEADER_ROWS;

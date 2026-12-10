@@ -1,0 +1,868 @@
+//! Compact sparse storage for the main cell region.
+//!
+//! One cell is a 1-byte tag plus an 8-byte word: 9 bytes per cell, with no
+//! per-cell heap block. The tag holds 1..=8 for inline text of that length, so
+//! a short value such as `12345678` costs one word and nothing else. Longer
+//! text goes to an append-only byte arena and the word holds its offset and
+//! length. If that 4 GiB arena is ever full, a value goes to a rare escape
+//! map instead of being lost.
+//!
+//! Cells are grouped into chunks of 256 rows by 8 columns. A chunk holds its
+//! cells either as a sorted small vector (sparse) or as a dense 2048-slot
+//! block (more than half full). Dense blocks come from a [`Store`], which is
+//! the same index-addressed store that can live above 4 GiB in a P32L64 build.
+//!
+//! Nothing here is a pointer into cell data. A read copies at most 32 bytes
+//! into a [`CellStr`]; that is what makes the same code safe on x64 and on
+//! x32on64, where a cell above 4 GiB has no pointer that could name it.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::ops::Deref;
+
+use super::store::Store;
+
+/// Rows per chunk.
+pub const CHUNK_ROWS: u32 = 256;
+/// Columns per chunk.
+pub const CHUNK_COLS: u32 = 8;
+/// Cells per dense chunk.
+const CHUNK_CELLS: usize = (CHUNK_ROWS * CHUNK_COLS) as usize;
+/// Promote a sparse chunk above this many cells.
+const PROMOTE_AT: usize = CHUNK_CELLS / 2;
+
+/// Tag: empty cell.
+const TAG_EMPTY: u8 = 0;
+/// Tag: text held by the arena; the word is `offset | length << 32`.
+const TAG_ARENA: u8 = 9;
+/// Tag: the word is an id in the escape map (arena full, or a very long value).
+const TAG_ESCAPE: u8 = 11;
+
+/// Inline bytes a [`CellStr`] copies before it needs a heap buffer.
+const CELLSTR_INLINE: usize = 32;
+
+/// A read value: at most 32 bytes inline, or a heap string for longer text.
+///
+/// This owns its bytes on purpose. A cell in a store above 4 GiB cannot be
+/// borrowed: there is no 4-byte pointer that could name it.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct CellStr {
+    buf: [u8; CELLSTR_INLINE],
+    len: u8,
+    heap: Option<Box<str>>,
+}
+
+impl CellStr {
+    /// Build from UTF-8 bytes. Short text copies into the inline buffer.
+    fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        Some(Self::from(std::str::from_utf8(bytes).ok()?))
+    }
+
+    fn from_inline(word: u64, len: u8) -> Self {
+        let mut buf = [0u8; CELLSTR_INLINE];
+        let bytes = word.to_ne_bytes();
+        let len = (len as usize).min(8);
+        buf[..len].copy_from_slice(&bytes[..len]);
+        Self {
+            buf,
+            len: len as u8,
+            heap: None,
+        }
+    }
+
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        match &self.heap {
+            Some(s) => s,
+            None => {
+                // Bytes come from `&str` at write time, so they are valid UTF-8.
+                std::str::from_utf8(&self.buf[..self.len as usize]).unwrap_or("")
+            }
+        }
+    }
+}
+
+impl Deref for CellStr {
+    type Target = str;
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for CellStr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl fmt::Debug for CellStr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl From<&str> for CellStr {
+    fn from(s: &str) -> Self {
+        if s.len() <= CELLSTR_INLINE {
+            let mut buf = [0u8; CELLSTR_INLINE];
+            buf[..s.len()].copy_from_slice(s.as_bytes());
+            Self {
+                buf,
+                len: s.len() as u8,
+                heap: None,
+            }
+        } else {
+            Self {
+                buf: [0; CELLSTR_INLINE],
+                len: 0,
+                heap: Some(s.into()),
+            }
+        }
+    }
+}
+
+impl From<String> for CellStr {
+    fn from(s: String) -> Self {
+        if s.len() <= CELLSTR_INLINE {
+            Self::from(s.as_str())
+        } else {
+            Self {
+                buf: [0; CELLSTR_INLINE],
+                len: 0,
+                heap: Some(s.into_boxed_str()),
+            }
+        }
+    }
+}
+
+impl PartialEq<str> for CellStr {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<&str> for CellStr {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+/// One sparse chunk cell, in chunk-local order.
+#[derive(Clone, Copy, Debug)]
+struct SmallCell {
+    idx: u16,
+    tag: u8,
+    word: u64,
+}
+
+#[derive(Clone, Debug)]
+enum Chunk {
+    Small(Vec<SmallCell>),
+    Dense { block: u32, used: u32 },
+}
+
+/// An append-only byte arena for text longer than 8 bytes.
+#[derive(Clone, Debug, Default)]
+struct TextArena {
+    bytes: Store<[u8; 8]>,
+    len: usize,
+}
+
+impl TextArena {
+    fn push(&mut self, s: &str) -> Option<(u32, u32)> {
+        let off = self.len;
+        let end = off.checked_add(s.len())?;
+        if end > u32::MAX as usize {
+            return None;
+        }
+        let words_end = (end + 7) / 8;
+        if !self.bytes.grow_to(words_end) {
+            return None;
+        }
+        let raw = s.as_bytes();
+        for word_index in off / 8..words_end {
+            let word_start = word_index * 8;
+            let from = off.max(word_start);
+            let to = end.min(word_start + 8);
+            let mut word = self.bytes.get(word_index as u32)?;
+            word[from - word_start..to - word_start]
+                .copy_from_slice(&raw[from - off..to - off]);
+            if !self.bytes.set(word_index as u32, word) {
+                return None;
+            }
+        }
+        self.len = end;
+        Some((off as u32, raw.len() as u32))
+    }
+
+    /// Copy `out.len()` bytes starting at `off`, word by word.
+    fn copy_out(&self, off: usize, out: &mut [u8]) -> Option<()> {
+        let end = off.checked_add(out.len())?;
+        for word_index in off / 8..(end + 7) / 8 {
+            let word_start = word_index * 8;
+            let word = self.bytes.get(word_index as u32)?;
+            let from = off.max(word_start);
+            let to = end.min(word_start + 8);
+            let dst = from - off;
+            out[dst..dst + (to - from)].copy_from_slice(&word[from - word_start..to - word_start]);
+        }
+        Some(())
+    }
+
+    fn text(&self, off: u32, len: u32) -> Option<CellStr> {
+        let off = off as usize;
+        let len = len as usize;
+        if off.checked_add(len)? > self.len {
+            return None;
+        }
+        if len <= CELLSTR_INLINE {
+            let mut buf = [0u8; CELLSTR_INLINE];
+            self.copy_out(off, &mut buf[..len])?;
+            CellStr::from_bytes(&buf[..len])
+        } else {
+            let mut out = vec![0u8; len];
+            self.copy_out(off, &mut out)?;
+            Some(CellStr::from(String::from_utf8(out).ok()?))
+        }
+    }
+}
+
+/// Sparse, compact storage for main cells.
+#[derive(Clone, Debug, Default)]
+pub struct MainStore {
+    bands: BTreeMap<u32, Band>,
+    len: usize,
+    words: Store<u64>,
+    tags: Store<[u8; 8]>,
+    free: Vec<u32>,
+    arena: TextArena,
+    escapes: Vec<Option<Box<str>>>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Band {
+    cols: BTreeMap<u32, Chunk>,
+}
+
+/// Where a logical `(row, col)` lives: row band, column chunk, chunk index.
+#[inline]
+fn split(row: u32, col: u32) -> (u32, u32, u16) {
+    let band = row / CHUNK_ROWS;
+    let col_chunk = col / CHUNK_COLS;
+    let idx = ((row % CHUNK_ROWS) * CHUNK_COLS + (col % CHUNK_COLS)) as u16;
+    (band, col_chunk, idx)
+}
+
+#[inline]
+fn join(band: u32, col_chunk: u32, idx: u16) -> (u32, u32) {
+    let idx = idx as u32;
+    let row = band * CHUNK_ROWS + idx / CHUNK_COLS;
+    let col = col_chunk * CHUNK_COLS + idx % CHUNK_COLS;
+    (row, col)
+}
+
+/// Read a chunk cell. `Small` needs no store.
+#[inline]
+fn read_cell(chunk: &Chunk, words: &Store<u64>, tags: &Store<[u8; 8]>, idx: u16) -> (u8, u64) {
+    match chunk {
+        Chunk::Small(v) => match v.binary_search_by_key(&idx, |c| c.idx) {
+            Ok(i) => (v[i].tag, v[i].word),
+            Err(_) => (TAG_EMPTY, 0),
+        },
+        Chunk::Dense { block, .. } => {
+            let tag = dense_tag(tags, *block, idx);
+            if tag == TAG_EMPTY {
+                (TAG_EMPTY, 0)
+            } else {
+                (tag, dense_word(words, *block, idx))
+            }
+        }
+    }
+}
+
+#[inline]
+fn dense_tag(tags: &Store<[u8; 8]>, block: u32, idx: u16) -> u8 {
+    let i = idx as usize;
+    let ti = block as usize * (CHUNK_CELLS / 8) + i / 8;
+    tags.get(ti as u32).unwrap_or([0; 8])[i % 8]
+}
+
+#[inline]
+fn dense_word(words: &Store<u64>, block: u32, idx: u16) -> u64 {
+    let wi = block as usize * CHUNK_CELLS + idx as usize;
+    words.get(wi as u32).unwrap_or(0)
+}
+
+fn dense_write(
+    words: &mut Store<u64>,
+    tags: &mut Store<[u8; 8]>,
+    block: u32,
+    idx: u16,
+    tag: u8,
+    word: u64,
+) {
+    let i = idx as usize;
+    let wi = (block as usize * CHUNK_CELLS + i) as u32;
+    let ti = (block as usize * (CHUNK_CELLS / 8) + i / 8) as u32;
+    let mut slot = tags.get(ti).unwrap_or([0; 8]);
+    slot[i % 8] = tag;
+    tags.set(ti, slot);
+    words.set(wi, word);
+}
+
+/// Reserve the next dense block: 2048 words and 256 tag words (8 tags each).
+/// None when the store cannot grow, which keeps the chunk sparse.
+fn grow_blocks(words: &mut Store<u64>, tags: &mut Store<[u8; 8]>) -> Option<u32> {
+    let block = (words.len() / CHUNK_CELLS) as u32;
+    let words_end = (block as usize + 1) * CHUNK_CELLS;
+    if words.grow_to(words_end) && tags.grow_to(words_end / 8) {
+        Some(block)
+    } else {
+        None
+    }
+}
+
+/// Sparse write: insert, replace, or delete one cell of a sorted chunk.
+fn small_set(v: &mut Vec<SmallCell>, idx: u16, tag: u8, word: u64) {
+    match v.binary_search_by_key(&idx, |c| c.idx) {
+        Ok(i) => {
+            if tag == TAG_EMPTY {
+                v.remove(i);
+            } else {
+                v[i].tag = tag;
+                v[i].word = word;
+            }
+        }
+        Err(i) => {
+            if tag != TAG_EMPTY {
+                v.insert(i, SmallCell { idx, tag, word });
+            }
+        }
+    }
+}
+
+fn decode(
+    arena: &TextArena,
+    escapes: &[Option<Box<str>>],
+    tag: u8,
+    word: u64,
+) -> Option<CellStr> {
+    match tag {
+        TAG_EMPTY => None,
+        1..=8 => Some(CellStr::from_inline(word, tag)),
+        TAG_ARENA => arena.text(word as u32, (word >> 32) as u32),
+        TAG_ESCAPE => escapes
+            .get(word as usize)
+            .and_then(|s| s.as_deref())
+            .map(CellStr::from),
+        _ => None,
+    }
+}
+
+impl MainStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Number of stored cells.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The 64-bit base of the dense-slot store (0 while no chunk is dense).
+    pub fn store_base(&self) -> u64 {
+        self.words.base()
+    }
+
+    /// Bytes of the dense-slot and tag stores that are mapped.
+    pub fn mapped_bytes(&self) -> usize {
+        self.words.mapped_bytes()
+            + self.tags.mapped_bytes()
+            + self.arena.bytes.mapped_bytes()
+    }
+
+    /// Bytes actually used by dense slots and tags (9 per dense cell).
+    pub fn slot_bytes(&self) -> usize {
+        self.words.len() * 8 + self.tags.len() * 8
+    }
+
+    /// Rough bytes held by cell data: slots, tags, directory and arena text.
+    /// Used by tests and by the benchmark to check the 9-byte claim.
+    pub fn approx_bytes(&self) -> usize {
+        let mut bytes = self.words.len() * 8 + self.tags.len() * 8;
+        let mut chunks = 0usize;
+        for band in self.bands.values() {
+            for chunk in band.cols.values() {
+                chunks += 1;
+                if let Chunk::Small(v) = chunk {
+                    bytes += v.len() * std::mem::size_of::<SmallCell>();
+                }
+            }
+        }
+        // The directory: one map entry per band and per chunk, about 64 B each.
+        let bands = self.bands.len();
+        bytes + (bands + chunks) * 64 + self.arena.len + self.escapes.len() * 32
+    }
+
+    /// Read one cell.
+    pub fn get(&self, row: u32, col: u32) -> Option<CellStr> {
+        let (band_i, col_chunk, idx) = split(row, col);
+        let chunk = self.bands.get(&band_i)?.cols.get(&col_chunk)?;
+        let (tag, word) = read_cell(chunk, &self.words, &self.tags, idx);
+        decode(&self.arena, &self.escapes, tag, word)
+    }
+
+    /// Insert or replace one cell. Returns the old value, if any.
+    pub fn insert(&mut self, row: u32, col: u32, value: &str) -> Option<String> {
+        if value.is_empty() {
+            return self.remove(row, col);
+        }
+        // One read serves both the old value and the occupancy test: every
+        // tag that is not empty decodes to a value.
+        let old = self.get(row, col).map(|c| c.to_string());
+        let cell_was_empty = old.is_none();
+        let (tag, word) = self.encode(value);
+        let (band_i, col_chunk, idx) = split(row, col);
+        {
+            let MainStore {
+                ref mut bands,
+                ref mut words,
+                ref mut tags,
+                ref mut free,
+                ..
+            } = *self;
+            let band = bands.entry(band_i).or_default();
+            let chunk = band
+                .cols
+                .entry(col_chunk)
+                .or_insert_with(|| Chunk::Small(Vec::new()));
+            match chunk {
+                Chunk::Small(v) => small_set(v, idx, tag, word),
+                Chunk::Dense { block, used } => {
+                    if cell_was_empty {
+                        *used += 1;
+                    }
+                    dense_write(words, tags, *block, idx, tag, word);
+                }
+            }
+            // Promote a chunk that is more than half full.
+            if let Chunk::Small(cells) = chunk {
+                if cells.len() > PROMOTE_AT {
+                    let cells = match std::mem::replace(chunk, Chunk::Small(Vec::new())) {
+                        Chunk::Small(cells) => cells,
+                        Chunk::Dense { .. } => Vec::new(),
+                    };
+                    match free.pop().or_else(|| grow_blocks(words, tags)) {
+                        Some(block) => {
+                            for cell in &cells {
+                                dense_write(words, tags, block, cell.idx, cell.tag, cell.word);
+                            }
+                            let used = cells.len() as u32;
+                            *chunk = Chunk::Dense { block, used };
+                        }
+                        // Out of room for a dense block: stay sparse.
+                        None => *chunk = Chunk::Small(cells),
+                    }
+                }
+            }
+        }
+        if cell_was_empty {
+            self.len += 1;
+        }
+        old
+    }
+
+    /// Remove one cell. Returns the old value, if any.
+    pub fn remove(&mut self, row: u32, col: u32) -> Option<String> {
+        let (band_i, col_chunk, idx) = split(row, col);
+        let old;
+        let chunk_empty;
+        {
+            let MainStore {
+                ref mut bands,
+                ref mut words,
+                ref mut tags,
+                ref mut free,
+                ref arena,
+                ref mut escapes,
+                ..
+            } = *self;
+            let band = bands.get_mut(&band_i)?;
+            let chunk = band.cols.get_mut(&col_chunk)?;
+            let (tag, word) = read_cell(chunk, words, tags, idx);
+            if tag == TAG_EMPTY {
+                return None;
+            }
+            chunk_empty = match chunk {
+                Chunk::Small(v) => {
+                    small_set(v, idx, TAG_EMPTY, 0);
+                    v.is_empty()
+                }
+                Chunk::Dense { block, used } => {
+                    dense_write(words, tags, *block, idx, TAG_EMPTY, 0);
+                    *used = used.saturating_sub(1);
+                    *used == 0
+                }
+            };
+            // Decode before the escape id is dropped: the map holds the only
+            // copy of a value that did not fit in the arena.
+            old = decode(arena, escapes, tag, word).map(|c| c.to_string());
+            if tag == TAG_ESCAPE {
+                if let Some(slot) = escapes.get_mut(word as usize) {
+                    *slot = None;
+                }
+            }
+            if chunk_empty {
+                // A dense block goes back on the free list; a small chunk just
+                // drops. Then drop the chunk, and the band if it is now empty.
+                let freed = match chunk {
+                    Chunk::Dense { block, .. } => Some(*block),
+                    Chunk::Small(_) => None,
+                };
+                band.cols.remove(&col_chunk);
+                if let Some(block) = freed {
+                    free.push(block);
+                }
+                if band.cols.is_empty() {
+                    bands.remove(&band_i);
+                }
+            }
+        }
+        if old.is_some() {
+            self.len -= 1;
+        }
+        old
+    }
+
+    /// Does this row hold any stored cell? For the occupancy cross-checks.
+    pub fn row_has_cells(&self, row: u32) -> bool {
+        let band_i = row / CHUNK_ROWS;
+        let lr = (row % CHUNK_ROWS) as u16 * CHUNK_COLS as u16;
+        let Some(band) = self.bands.get(&band_i) else {
+            return false;
+        };
+        band.cols.values().any(|chunk| match chunk {
+            Chunk::Small(v) => {
+                let start = v.partition_point(|c| c.idx < lr);
+                start < v.len() && v[start].idx < lr + CHUNK_COLS as u16
+            }
+            Chunk::Dense { block, .. } => (0..CHUNK_COLS as u16)
+                .any(|j| dense_tag(&self.tags, *block, lr + j) != TAG_EMPTY),
+        })
+    }
+
+    /// Does this column hold any stored cell? For the occupancy cross-checks.
+    pub fn col_has_cells(&self, col: u32) -> bool {
+        let col_chunk = col / CHUNK_COLS;
+        let j = (col % CHUNK_COLS) as u16;
+        self.bands.values().any(|band| {
+            band.cols.get(&col_chunk).is_some_and(|chunk| match chunk {
+                Chunk::Small(v) => v.iter().any(|cell| cell.idx % CHUNK_COLS as u16 == j),
+                Chunk::Dense { block, .. } => (0..CHUNK_ROWS as u16).any(|lr| {
+                    dense_tag(&self.tags, *block, lr * CHUNK_COLS as u16 + j) != TAG_EMPTY
+                }),
+            })
+        })
+    }
+
+    /// Walk every stored cell in `(row, col)` order.
+    pub fn for_each(&self, f: &mut dyn FnMut(u32, u32, &str)) {
+        for (&band_i, band) in &self.bands {
+            for lr in 0..CHUNK_ROWS as u16 {
+                for (&col_chunk, chunk) in &band.cols {
+                    self.for_chunk_row(chunk, band_i, col_chunk, lr, f);
+                }
+            }
+        }
+    }
+
+    /// Keep only cells that pass `f(row, col)`.
+    pub fn retain(&mut self, mut f: impl FnMut(u32, u32) -> bool) {
+        let mut doomed: Vec<(u32, u32)> = Vec::new();
+        self.for_each(&mut |r, c, _| {
+            if !f(r, c) {
+                doomed.push((r, c));
+            }
+        });
+        for (r, c) in doomed {
+            self.remove(r, c);
+        }
+    }
+
+    /// Take every cell out, leaving an empty store.
+    pub fn drain(&mut self) -> Vec<(u32, u32, String)> {
+        let mut out: Vec<(u32, u32, String)> = Vec::with_capacity(self.len);
+        self.for_each(&mut |r, c, v| out.push((r, c, v.to_string())));
+        *self = MainStore::new();
+        out
+    }
+
+    /// Same cells, same values, in any order.
+    pub fn equals(&self, other: &Self) -> bool {
+        if self.len != other.len {
+            return false;
+        }
+        let mut same = true;
+        self.for_each(&mut |r, c, v| {
+            if same && other.get(r, c).as_deref() != Some(v) {
+                same = false;
+            }
+        });
+        same
+    }
+
+    // --- internals -------------------------------------------------------
+
+    fn encode(&mut self, value: &str) -> (u8, u64) {
+        if value.len() <= 8 {
+            let mut bytes = [0u8; 8];
+            bytes[..value.len()].copy_from_slice(value.as_bytes());
+            return (value.len() as u8, u64::from_ne_bytes(bytes));
+        }
+        if let Some((off, len)) = self.arena.push(value) {
+            return (TAG_ARENA, off as u64 | ((len as u64) << 32));
+        }
+        // The 4 GiB arena is full. Keep the value out of line rather than lose
+        // it; this list should stay empty for normal sheets. At 2^32 escapes
+        // the id would not fit the word, so the cell is left out.
+        match u32::try_from(self.escapes.len()) {
+            Ok(id) => {
+                self.escapes.push(Some(value.into()));
+                (TAG_ESCAPE, id as u64)
+            }
+            Err(_) => (TAG_EMPTY, 0),
+        }
+    }
+
+    fn for_chunk_row(
+        &self,
+        chunk: &Chunk,
+        band_i: u32,
+        col_chunk: u32,
+        lr: u16,
+        f: &mut dyn FnMut(u32, u32, &str),
+    ) {
+        let base = lr * CHUNK_COLS as u16;
+        match chunk {
+            Chunk::Small(v) => {
+                let start = v.partition_point(|c| c.idx < base);
+                for cell in &v[start..] {
+                    if cell.idx >= base + CHUNK_COLS as u16 {
+                        break;
+                    }
+                    if let Some(value) = decode(&self.arena, &self.escapes, cell.tag, cell.word) {
+                        let (r, c) = join(band_i, col_chunk, cell.idx);
+                        f(r, c, value.as_str());
+                    }
+                }
+            }
+            Chunk::Dense { block, .. } => {
+                for j in 0..CHUNK_COLS as u16 {
+                    let idx = base + j;
+                    let tag = dense_tag(&self.tags, *block, idx);
+                    if tag == TAG_EMPTY {
+                        continue;
+                    }
+                    let word = dense_word(&self.words, *block, idx);
+                    if let Some(value) = decode(&self.arena, &self.escapes, tag, word) {
+                        let (r, c) = join(band_i, col_chunk, idx);
+                        f(r, c, value.as_str());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_store() {
+        let s = MainStore::new();
+        assert!(s.is_empty());
+        assert_eq!(s.get(0, 0), None);
+        assert_eq!(s.len(), 0);
+    }
+
+    #[test]
+    fn short_text_is_inline_and_costs_about_nine_bytes() {
+        let mut s = MainStore::new();
+        for r in 0..1000 {
+            for c in 0..8 {
+                s.insert(r, c, "12345678");
+            }
+        }
+        assert_eq!(s.len(), 8000);
+        assert_eq!(s.get(999, 7).as_deref(), Some("12345678"));
+        assert!(
+            s.approx_bytes() < 8000 * 12,
+            "8000 cells took {} bytes",
+            s.approx_bytes()
+        );
+    }
+
+    #[test]
+    fn long_text_roundtrips_through_the_arena() {
+        let mut s = MainStore::new();
+        let long = "a value that is longer than eight bytes";
+        s.insert(3, 2, long);
+        assert_eq!(s.get(3, 2).as_deref(), Some(long));
+        let very_long = "x".repeat(1000);
+        s.insert(4, 2, &very_long);
+        assert_eq!(s.get(4, 2).as_deref(), Some(very_long.as_str()));
+        assert_eq!(s.get(3, 2).as_deref(), Some(long));
+    }
+
+    #[test]
+    fn replace_returns_the_old_value() {
+        let mut s = MainStore::new();
+        assert_eq!(s.insert(0, 0, "one"), None);
+        assert_eq!(s.insert(0, 0, "two"), Some("one".into()));
+        assert_eq!(s.get(0, 0).as_deref(), Some("two"));
+        assert_eq!(s.len(), 1);
+    }
+
+    #[test]
+    fn remove_shrinks_and_frees_chunks() {
+        let mut s = MainStore::new();
+        for r in 0..300 {
+            s.insert(r, 0, "x");
+        }
+        assert_eq!(s.len(), 300);
+        for r in 0..300 {
+            assert_eq!(s.remove(r, 0), Some("x".into()));
+        }
+        assert!(s.is_empty());
+        assert!(s.bands.is_empty(), "empty chunks must be freed");
+        assert_eq!(s.remove(0, 0), None);
+    }
+
+    #[test]
+    fn dense_promotion_keeps_values() {
+        let mut s = MainStore::new();
+        for r in 0..CHUNK_ROWS {
+            for c in 0..CHUNK_COLS {
+                s.insert(r, c, if c == 0 { "v" } else { "w" });
+            }
+        }
+        assert_eq!(s.len() as u32, CHUNK_ROWS * CHUNK_COLS);
+        for r in 0..CHUNK_ROWS {
+            for c in 0..CHUNK_COLS {
+                assert_eq!(
+                    s.get(r, c).as_deref(),
+                    Some(if c == 0 { "v" } else { "w" })
+                );
+            }
+        }
+        for r in 0..CHUNK_ROWS {
+            for c in 1..CHUNK_COLS {
+                s.remove(r, c);
+            }
+        }
+        assert_eq!(s.len() as u32, CHUNK_ROWS);
+        for r in 0..CHUNK_ROWS {
+            assert_eq!(s.get(r, 0).as_deref(), Some("v"));
+        }
+        // Now delete the rest: the dense block must be freed and reusable.
+        for r in 0..CHUNK_ROWS {
+            s.remove(r, 0);
+        }
+        assert!(s.is_empty());
+        for r in 0..CHUNK_ROWS {
+            for c in 0..CHUNK_COLS {
+                s.insert(r + CHUNK_ROWS, c, "z");
+            }
+        }
+        assert_eq!(s.get(CHUNK_ROWS, 0).as_deref(), Some("z"));
+    }
+
+    #[test]
+    fn iteration_is_row_major_across_column_chunks() {
+        let mut s = MainStore::new();
+        s.insert(0, 0, "a");
+        s.insert(0, 100, "b");
+        s.insert(1, 0, "c");
+        s.insert(300, 5, "d");
+        let mut seen = Vec::new();
+        s.for_each(&mut |r, c, v| seen.push((r, c, v.to_string())));
+        assert_eq!(
+            seen,
+            vec![
+                (0, 0, "a".to_string()),
+                (0, 100, "b".to_string()),
+                (1, 0, "c".to_string()),
+                (300, 5, "d".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn retain_and_drain() {
+        let mut s = MainStore::new();
+        for r in 0..10 {
+            s.insert(r, r % 3, "x");
+        }
+        s.retain(|r, _| r < 5);
+        assert_eq!(s.len(), 5);
+        let cells = s.drain();
+        assert_eq!(cells.len(), 5);
+        assert!(s.is_empty());
+        let mut t = MainStore::new();
+        for (r, c, v) in cells {
+            t.insert(r, c, &v);
+        }
+        assert_eq!(t.len(), 5);
+        assert_eq!(t.get(0, 0).as_deref(), Some("x"));
+    }
+
+    #[test]
+    fn length_matches_the_cells_walked() {
+        let mut s = MainStore::new();
+        for r in 0..600 {
+            for c in 0..CHUNK_COLS {
+                s.insert(r, c, "x");
+            }
+        }
+        let mut counted = 0usize;
+        s.for_each(&mut |_, _, _| counted += 1);
+        assert_eq!(s.len(), counted);
+        assert_eq!(s.len() as u32, 600 * CHUNK_COLS);
+        // Replacements do not change the length; removals do.
+        s.insert(0, 0, "y");
+        assert_eq!(s.len(), counted);
+        s.remove(0, 0);
+        assert_eq!(s.len(), counted - 1);
+    }
+
+    #[test]
+    fn retain_removes_empty_chunks() {
+        let mut s = MainStore::new();
+        for r in 0..2000 {
+            s.insert(r, 1, "x");
+        }
+        s.retain(|r, _| r < 10);
+        assert_eq!(s.len(), 10);
+        let mut n = 0;
+        s.for_each(&mut |_, _, _| n += 1);
+        assert_eq!(n, 10);
+    }
+
+    #[test]
+    fn cellstr_holds_short_and_long_text() {
+        let a = CellStr::from("12345678");
+        assert_eq!(a.as_str(), "12345678");
+        let long = "x".repeat(100);
+        let b = CellStr::from(long.as_str());
+        assert_eq!(b.len(), 100);
+        assert_eq!(a, "12345678");
+        assert!(a != "1234567");
+    }
+}
