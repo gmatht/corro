@@ -388,8 +388,9 @@ impl MainStore {
     }
 
     /// Bytes actually used by dense slots and tags (9 per dense cell).
-    pub fn slot_bytes(&self) -> usize {
-        self.words.len() * 8 + self.tags.len() * 8
+    /// Returns u64: a 4 GiB store does not fit in a 32-bit usize.
+    pub fn slot_bytes(&self) -> u64 {
+        self.words.len() as u64 * 8 + self.tags.len() as u64 * 8
     }
 
     /// Rough bytes held by cell data: slots, tags, directory and arena text.
@@ -707,6 +708,20 @@ mod tests {
             "8000 cells took {} bytes",
             s.approx_bytes()
         );
+    }
+
+    #[test]
+    fn slot_bytes_is_nine_per_dense_cell() {
+        let mut s = MainStore::new();
+        for r in 0..CHUNK_ROWS as u32 {
+            for c in 0..CHUNK_COLS as u32 {
+                s.insert(r, c, "12345678");
+            }
+        }
+        // One full dense chunk. A 32-bit usize would wrap only at about
+        // 477M cells, so the return type is checked as u64 here.
+        let bytes: u64 = s.slot_bytes();
+        assert_eq!(bytes, CHUNK_CELLS as u64 * 9, "dense slot bytes");
     }
 
     #[test]
