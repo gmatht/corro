@@ -1234,6 +1234,12 @@ fn try_main() -> (Result<(), Box<dyn std::error::Error>>, Option<String>) {
                 Err(e) => return (Err(e.into()), None),
             };
             rss_report("after-import");
+            // Benchmark hook: stop after the import so the load cost can be
+            // measured without the export. Ignored when unset.
+            if std::env::var_os("CORRO_LOAD_ONLY").is_some() {
+                println!("corro load-only: import done");
+                return (Ok(()), None);
+            }
             // Measure the row summary on this sheet: build it, report, drop it.
             // The streaming delimited export never builds it, so this is the
             // cost a summary-taking path (ODS) would add at the peak.
