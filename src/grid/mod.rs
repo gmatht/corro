@@ -904,7 +904,7 @@ pub struct Grid {
     /// Cursor floor: never shrink extent_main_cols below this (0 = no floor).
     min_extent_main_cols: u32,
     // --- Derived occupancy index (counts of stored cells; spills excluded) ---
-    main_row_counts: BTreeMap<u32, usize>,
+    main_row_counts: MainRows,
     main_col_counts: BTreeMap<u32, usize>,
     left_row_counts: BTreeMap<u32, usize>,
     left_col_counts: BTreeMap<usize, usize>,
@@ -972,6 +972,92 @@ impl PartialEq for Grid {
 
 impl Eq for Grid {}
 
+/// Rows of the main region that hold at least one stored cell.
+///
+/// A bitmap costs one bit a row: 8 MiB on a 64M-row sheet, where the map it
+/// replaces cost about 14 B a row — 850 MB on the 4 GiB benchmark sheet.
+/// Rows at or above [`MAIN_ROWS_DENSE`] go in a set instead, so a sheet that
+/// uses only high row numbers does not reserve a large bitmap.
+#[derive(Clone, Debug, Default)]
+struct MainRows {
+    bits: Vec<u64>,
+    high: BTreeSet<u32>,
+}
+
+/// Highest row number the bitmap covers. 2^26 = 64M rows = 8 MiB of bits.
+const MAIN_ROWS_DENSE: u32 = 1 << 26;
+
+impl MainRows {
+    /// Mark `row` as holding content. Idempotent.
+    fn set(&mut self, row: u32) {
+        if row >= MAIN_ROWS_DENSE {
+            self.high.insert(row);
+            return;
+        }
+        let word = (row / 64) as usize;
+        if word >= self.bits.len() {
+            self.bits.resize(word + 1, 0);
+        }
+        self.bits[word] |= 1u64 << (row % 64);
+    }
+
+    /// Mark `row` as empty.
+    fn clear_row(&mut self, row: u32) {
+        if row >= MAIN_ROWS_DENSE {
+            self.high.remove(&row);
+            return;
+        }
+        if let Some(word) = self.bits.get_mut((row / 64) as usize) {
+            *word &= !(1u64 << (row % 64));
+        }
+    }
+
+    /// Does `row` hold content?
+    fn contains(&self, row: u32) -> bool {
+        if row >= MAIN_ROWS_DENSE {
+            return self.high.contains(&row);
+        }
+        self.bits
+            .get((row / 64) as usize)
+            .is_some_and(|word| word & (1u64 << (row % 64)) != 0)
+    }
+
+    /// Drop every row.
+    fn clear(&mut self) {
+        self.bits.clear();
+        self.high.clear();
+    }
+
+    /// The highest row that holds content.
+    fn max(&self) -> Option<u32> {
+        if let Some(&row) = self.high.last() {
+            return Some(row);
+        }
+        let last = self.bits.iter().rposition(|&word| word != 0)?;
+        let word = self.bits[last];
+        Some(last as u32 * 64 + 63 - word.leading_zeros())
+    }
+
+    /// Every row that holds content, in ascending order.
+    fn iter(&self) -> impl Iterator<Item = u32> + '_ {
+        self.bits
+            .iter()
+            .enumerate()
+            .flat_map(|(i, &word)| {
+                let mut word = word;
+                std::iter::from_fn(move || {
+                    if word == 0 {
+                        return None;
+                    }
+                    let bit = word.trailing_zeros();
+                    word &= word - 1;
+                    Some(i as u32 * 64 + bit)
+                })
+            })
+            .chain(self.high.iter().copied())
+    }
+}
+
 impl Default for Grid {
     fn default() -> Self {
         Self::new(1, 1)
@@ -1001,7 +1087,7 @@ impl Grid {
             spills_dirty: true,
             min_extent_main_rows: 0,
             min_extent_main_cols: 0,
-            main_row_counts: BTreeMap::new(),
+            main_row_counts: MainRows::default(),
             main_col_counts: BTreeMap::new(),
             left_row_counts: BTreeMap::new(),
             left_col_counts: BTreeMap::new(),
@@ -1030,19 +1116,6 @@ impl Grid {
     }
 
     fn occ_dec<K: Ord>(map: &mut BTreeMap<K, usize>, key: &K) {
-        if let Some(cnt) = map.get_mut(key) {
-            *cnt -= 1;
-            if *cnt == 0 {
-                map.remove(key);
-            }
-        }
-    }
-
-    fn occ_inc_hash<K: Ord>(map: &mut BTreeMap<K, usize>, key: K) {
-        *map.entry(key).or_insert(0) += 1;
-    }
-
-    fn occ_dec_hash<K: Ord>(map: &mut BTreeMap<K, usize>, key: &K) {
         if let Some(cnt) = map.get_mut(key) {
             *cnt -= 1;
             if *cnt == 0 {
@@ -1175,13 +1248,13 @@ impl Grid {
         // pair per cell first cost 8 B a cell: on a 4 GiB sheet that was a
         // 3.8 GB list, and on a 32-bit build it asked for more than one `Vec`
         // can hold (`capacity overflow`) at the end of the import.
-        let mut row_counts = std::mem::take(&mut self.main_row_counts);
+        let mut rows = std::mem::take(&mut self.main_row_counts);
         let mut col_counts = std::mem::take(&mut self.main_col_counts);
         self.main.for_each(&mut |r, c, _| {
-            Self::occ_inc(&mut row_counts, r);
+            rows.set(r);
             Self::occ_inc(&mut col_counts, c);
         });
-        self.main_row_counts = row_counts;
+        self.main_row_counts = rows;
         self.main_col_counts = col_counts;
         for &(r, mc) in self.left.keys() {
             Self::occ_inc(&mut self.left_row_counts, r);
@@ -1193,11 +1266,11 @@ impl Grid {
         }
         for &(r, col) in self.header.keys() {
             Self::occ_inc(&mut self.header_row_counts, r);
-            Self::occ_inc_hash(&mut self.header_col_counts, col);
+            Self::occ_inc(&mut self.header_col_counts, col);
         }
         for &(r, col) in self.footer.keys() {
             Self::occ_inc(&mut self.footer_row_counts, r);
-            Self::occ_inc_hash(&mut self.footer_col_counts, col);
+            Self::occ_inc(&mut self.footer_col_counts, col);
         }
     }
 
@@ -1314,18 +1387,18 @@ impl Grid {
         // once; sorting the flat lists is cheaper than a set of every row.
         let mut all: Vec<usize> = self
             .main_row_counts
-            .keys()
-            .chain(self.left_row_counts.keys())
-            .chain(self.right_row_counts.keys())
-            .map(|&r| r as usize)
+            .iter()
+            .chain(self.left_row_counts.keys().copied())
+            .chain(self.right_row_counts.keys().copied())
+            .map(|r| r as usize)
             .collect();
         all.sort_unstable();
         all.dedup();
         let mut main_right: Vec<usize> = self
             .main_row_counts
-            .keys()
-            .chain(self.right_row_counts.keys())
-            .map(|&r| r as usize)
+            .iter()
+            .chain(self.right_row_counts.keys().copied())
+            .map(|r| r as usize)
             .collect();
         main_right.sort_unstable();
         main_right.dedup();
@@ -1471,7 +1544,7 @@ impl Grid {
         }
         if r < hr + self.extent_main_rows as usize {
             let mru = (r - hr) as u32;
-            return self.main_row_counts.contains_key(&mru)
+            return self.main_row_counts.contains(mru)
                 || self.left_row_counts.contains_key(&mru)
                 || self.right_row_counts.contains_key(&mru);
         }
@@ -1567,11 +1640,13 @@ impl Grid {
         max_col_plus1 = max_col_plus1.max(self.min_extent_main_cols);
 
         // Compute new main rows from main, left and right occupancy.
-        let mut max_row_plus1: u32 = 0;
-        for &r in self
+        let mut max_row_plus1: u32 = self
             .main_row_counts
+            .max()
+            .map_or(0, |r| r.saturating_add(1));
+        for &r in self
+            .left_row_counts
             .keys()
-            .chain(self.left_row_counts.keys())
             .chain(self.right_row_counts.keys())
         {
             max_row_plus1 = max_row_plus1.max(r.saturating_add(1));
@@ -2013,7 +2088,7 @@ impl Grid {
                     if value.is_empty() {
                         if let Some(old) = self.header.remove(&(*row, *col)) {
                             Self::occ_dec(&mut self.header_row_counts, row);
-                            Self::occ_dec_hash(&mut self.header_col_counts, col);
+                            Self::occ_dec(&mut self.header_col_counts, col);
                             self.note_formula_replace(Some(&old), false);
                             Self::width_dec(
                                 &mut self.col_content_widths,
@@ -2027,7 +2102,7 @@ impl Grid {
                         match self.header.insert((*row, *col), value) {
                             None => {
                                 Self::occ_inc(&mut self.header_row_counts, *row);
-                                Self::occ_inc_hash(&mut self.header_col_counts, *col);
+                                Self::occ_inc(&mut self.header_col_counts, *col);
                                 Self::width_inc(&mut self.col_content_widths, c, w);
                                 self.note_formula_replace(None, new_is_formula);
                             }
@@ -2054,7 +2129,7 @@ impl Grid {
                     if value.is_empty() {
                         if let Some(old) = self.footer.remove(&(*row, *col)) {
                             Self::occ_dec(&mut self.footer_row_counts, row);
-                            Self::occ_dec_hash(&mut self.footer_col_counts, col);
+                            Self::occ_dec(&mut self.footer_col_counts, col);
                             self.note_formula_replace(Some(&old), false);
                             Self::width_dec(
                                 &mut self.col_content_widths,
@@ -2068,7 +2143,7 @@ impl Grid {
                         match self.footer.insert((*row, *col), value) {
                             None => {
                                 Self::occ_inc(&mut self.footer_row_counts, *row);
-                                Self::occ_inc_hash(&mut self.footer_col_counts, *col);
+                                Self::occ_inc(&mut self.footer_col_counts, *col);
                                 Self::width_inc(&mut self.col_content_widths, c, w);
                                 self.note_formula_replace(None, new_is_formula);
                             }
@@ -2093,7 +2168,10 @@ impl Grid {
                 if value.is_empty() {
                     // Only shrink when an actual stored main cell was removed.
                     if let Some(old) = self.main.remove(r, c) {
-                        Self::occ_dec(&mut self.main_row_counts, &r);
+                        // The row bit clears only when that was the row's last cell.
+                        if !self.main.row_has_cells(r) {
+                            self.main_row_counts.clear_row(r);
+                        }
                         Self::occ_dec(&mut self.main_col_counts, &c);
                         self.note_formula_replace(Some(&old), false);
                         Self::width_dec(
@@ -2114,7 +2192,7 @@ impl Grid {
                     let new_is_formula = is_formula(&value);
                     match self.main.insert(r, c, &value) {
                         None => {
-                            Self::occ_inc(&mut self.main_row_counts, r);
+                            self.main_row_counts.set(r);
                             Self::occ_inc(&mut self.main_col_counts, c);
                             Self::width_inc(&mut self.col_content_widths, gc, w);
                             self.note_formula_replace(None, new_is_formula);
@@ -2306,6 +2384,11 @@ impl Grid {
         self.right = new_right;
 
         // Permute row occupancy the same way (column counts are unaffected).
+        let mut moved_rows = MainRows::default();
+        for old_r in self.main_row_counts.iter() {
+            moved_rows.set(new_pos_of_old[old_r as usize]);
+        }
+        self.main_row_counts = moved_rows;
         let permuted = |counts: &mut BTreeMap<u32, usize>| {
                 let mut next = BTreeMap::new();
                 for (old_r, cnt) in counts.iter() {
@@ -2313,7 +2396,6 @@ impl Grid {
                 }
                 *counts = next;
             };
-        permuted(&mut self.main_row_counts);
         permuted(&mut self.left_row_counts);
         permuted(&mut self.right_row_counts);
 
@@ -2975,11 +3057,18 @@ mod tests {
                 "col probe mismatch at global col {c}"
             );
         }
-        // Index totals must equal stored-cell counts exactly.
-        assert_eq!(
-            g.main_row_counts.values().sum::<usize>(),
-            g.main.len(),
-            "main row counts disagree with stored cells"
+        // Every main row up to the extent is listed exactly when it holds a
+        // stored cell, and no row beyond the extent is listed.
+        for r in 0..g.extent_main_rows {
+            assert_eq!(
+                g.main_row_counts.contains(r),
+                g.main.row_has_cells(r),
+                "main row index disagrees at row {r}"
+            );
+        }
+        assert!(
+            g.main_row_counts.max().is_none_or(|m| m < g.extent_main_rows),
+            "main row index lists a row past the extent"
         );
         assert_eq!(
             g.main_col_counts.values().sum::<usize>(),
