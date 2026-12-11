@@ -1233,6 +1233,18 @@ fn try_main() -> (Result<(), Box<dyn std::error::Error>>, Option<String>) {
                 Ok(w) => w,
                 Err(e) => return (Err(e.into()), None),
             };
+            rss_report("after-import");
+            // Measure the row summary on this sheet: build it, report, drop it.
+            // The streaming delimited export never builds it, so this is the
+            // cost a summary-taking path (ODS) would add at the peak.
+            if std::env::var_os("CORRO_RSS_STATS").is_some() {
+                let summary = workbook.active_sheet().grid.content_summary();
+                let main_rows = summary.main_rows_all.len();
+                rss_report("after-summary");
+                drop(summary);
+                println!("corro rss: summary main_rows={main_rows}");
+                rss_report("after-summary-drop");
+            }
             if let Err(e) = export_workbook_to_path(&workbook, &export_path) {
                 return (Err(e.into()), None);
             }
@@ -1411,6 +1423,32 @@ OPTIONS:\n\
     )
 }
 
+/// Current and peak resident memory in KiB, from `/proc/self/status`.
+/// Returns `None` where that file is absent.
+fn rss_kib() -> Option<(u64, u64)> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let field = |name: &str| {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(name))
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|value| value.parse::<u64>().ok())
+    };
+    Some((field("VmRSS:")?, field("VmHWM:")?))
+}
+
+/// Print one memory checkpoint when `CORRO_RSS_STATS` is set. Uses stdout,
+/// because the app sends stderr to its debug log.
+fn rss_report(stage: &str) {
+    if std::env::var_os("CORRO_RSS_STATS").is_none() {
+        return;
+    }
+    match rss_kib() {
+        Some((rss, peak)) => println!("corro rss: {stage} rss_kb={rss} peak_kb={peak}"),
+        None => println!("corro rss: {stage} unavailable"),
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn load_workbook_for_export(path: &std::path::Path) -> Result<corro::ops::WorkbookState, String> {
     let ext = path
@@ -1519,6 +1557,7 @@ fn export_workbook_to_path(
             if ext.is_empty() { "<none>" } else { ext.as_str() }
         )),
     };
+    rss_report("after-export");
     if std::env::var_os("CORRO_STORE_STATS").is_some() {
         // stdout, not stderr: the app sends stderr to its debug log.
         println!(

@@ -1,7 +1,7 @@
 //! TSV and CSV export for the main data region.
 
 use crate::formula;
-use crate::grid::{CellAddr, ColumnAddr, GridBox as Grid, GridContentSummary, FOOTER_ROWS, HEADER_ROWS, MARGIN_COLS};
+use crate::grid::{CellAddr, ColumnAddr, ExportRowIndex, GridBox as Grid, GridContentSummary, FOOTER_ROWS, HEADER_ROWS, MARGIN_COLS};
 use std::io::Write;
 use zip::write::FileOptions;
 
@@ -562,20 +562,41 @@ fn delimited_generic_rebase(
     include_row_label_column: bool,
     main_rows: &[usize],
 ) -> (i32, i32) {
-    // Row labels (~1, 1, 2, …) are a field *before* the col loop: count them in d_col.
-    // Left margin `<…` / `[A` style cols are the first c in (col_start..MARGIN_COLS) in the loop;
-    // `position(== MARGIN_COLS)` is exactly that many.
+    // Header rows come first, so the index of `HEADER_ROWS` is the count of
+    // header rows before the first main row.
+    let first_main = main_rows.iter().position(|&r| r >= HEADER_ROWS);
+    let header_rows = first_main.unwrap_or(main_rows.len());
+    let has_first_main_row = first_main.is_some_and(|i| main_rows[i] == HEADER_ROWS);
+    delimited_generic_rebase_counts(
+        col_start,
+        col_end,
+        include_header_row,
+        include_row_label_column,
+        header_rows,
+        has_first_main_row,
+    )
+}
+
+/// [`delimited_generic_rebase`] from row counts, for a streaming export.
+fn delimited_generic_rebase_counts(
+    col_start: usize,
+    col_end: usize,
+    include_header_row: bool,
+    include_row_label_column: bool,
+    header_rows: usize,
+    has_first_main_row: bool,
+) -> (i32, i32) {
     let d_col = (if include_row_label_column { 1 } else { 0 })
         + (col_start..col_end)
             .position(|c| c == MARGIN_COLS)
             .map(|i| i as i32)
             .unwrap_or(0);
     let base = if include_header_row { 1 } else { 0 };
-    let d_row = main_rows
-        .iter()
-        .position(|&r| r == HEADER_ROWS)
-        .map(|j| base + j as i32)
-        .unwrap_or(0);
+    let d_row = if has_first_main_row {
+        base + header_rows as i32
+    } else {
+        0
+    };
     (d_row, d_col)
 }
 
@@ -1058,80 +1079,73 @@ fn csv_quote(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
 }
 
-/// Column span and row order for TSV/CSV; must match [`export_delimited`].
-fn delimited_table_col_span_and_rows(
-    grid: &Grid,
-    options: &DelimitedExportOptions,
-) -> (usize, usize, Vec<usize>) {
-    let include_margins = options.include_margins;
-    let mr = grid.main_rows();
-    let mc = grid.main_cols();
-    let hr = HEADER_ROWS;
-    let lm = MARGIN_COLS;
-    let fr = FOOTER_ROWS;
-    let total_rows = hr + mr + fr;
-
-    let (col_start, col_end) = if include_margins {
+/// Column span for TSV/CSV; the row order and [`export_delimited`] share it.
+fn delimited_table_col_span(grid: &Grid, options: &DelimitedExportOptions) -> (usize, usize) {
+    if options.include_margins {
         // Preserve ascii_col_bounds when including margins: allow left-margin,
         // main block, and any right-margin columns that contain content. The
         // ascii_col_bounds helper already trims leading/trailing empty margin
         // columns; do not override its result here.
         ascii_col_bounds(grid)
     } else {
-        (lm, lm + mc)
-    };
-    // One occupancy summary shared by the bounds, the row order and the
-    // row filter below (ALGORITHMS.md §9.3.3).
+        (MARGIN_COLS, MARGIN_COLS + grid.main_cols())
+    }
+}
 
-    // Occupancy sets, computed once from the grid index instead of re-scanning
-    // every stored cell per row (ALGORITHMS.md §2.4). Membership below is the
-    // same predicate the per-row scans evaluated.
-    let summary = grid.content_summary();
-    let main_spans = main_row_index_bounds_for_export(&summary);
-
-    // For delimited export we prefer rows that matter to the main data block and
-    // file consumers: header rows, main rows that have main/right content, and
-    // explicit footer rows. Rows that only contain left-margin labels (annotations)
-    // are UI-only and historically not included in TSV/CSV output; filter them
-    // out here while still preserving contiguous main ranges when `main_spans`
-    // forces them to exist.
-    let mut rows: Vec<usize> = Vec::new();
-    for r in row_order(grid, &summary, total_rows) {
-        // `row_order` emits only header and footer rows that have cells; a main
-        // row needs its own test. The sorted row list answers it by binary
-        // search, so no set of every row is built.
-        let include = if r < hr || r >= hr + mr {
-            true
-        } else {
-            let main_row = r - hr;
-            let mut include = summary.main_rows_main_right.binary_search(&main_row).is_ok();
-            // If not present but the main spans force inclusion, include it.
-            if !include {
-                if let Some((mmin, mmax)) = main_spans {
-                    if main_row >= mmin && main_row <= mmax {
-                        include = true;
-                    }
-                }
-            }
-            // Include left-margin *aggregate* rows even when they have no Main/Right
-            // cells: a left-margin cell like `=TOTAL` marks a subtotal row that must
-            // appear in delimited Generic exports. Detect that via the ODS helper
-            // that recognizes margin aggregate labels.
-            if !include {
-                let left_raw = grid.text(&CellAddr::Left {
-                    col: MARGIN_COLS - 1,
-                    row: main_row as u32,
-                });
-                if crate::ods::subtotal_code_for_label(&left_raw).is_some() {
-                    include = true;
-                }
-            }
-            include
-        };
-        if include {
-            rows.push(r);
+/// Does this main row appear in a delimited export?
+///
+/// Header rows, main rows with main/right content, and footer rows appear.
+/// Rows that only contain left-margin labels (annotations) are UI-only and
+/// stay out of TSV/CSV output, except aggregate labels such as `=TOTAL`,
+/// which mark a subtotal row.
+fn delimited_main_row_included(grid: &Grid, index: &ExportRowIndex, row: u32) -> bool {
+    if grid.main_row_has_main_or_right(row) {
+        return true;
+    }
+    // Keep the contiguous main range that the grid shows as rows.
+    if let Some((mmin, mmax)) = index.main_main_right {
+        if row >= mmin && row <= mmax {
+            return true;
         }
     }
+    let left_raw = grid.text(&CellAddr::Left {
+        col: MARGIN_COLS - 1,
+        row,
+    });
+    crate::ods::subtotal_code_for_label(&left_raw).is_some()
+}
+
+/// Call `f` for each logical row a delimited export writes, in ascending
+/// order. The main rows come from the row bitmap, so no row list is built.
+fn for_each_delimited_row(grid: &Grid, f: &mut dyn FnMut(usize)) {
+    let index = grid.export_row_index();
+    let hr = HEADER_ROWS;
+    let mr = grid.main_rows();
+    for &r in &index.header_rows {
+        f(r as usize);
+    }
+    if let Some((lo, hi)) = index.main_any {
+        for main_row in lo..=hi {
+            if delimited_main_row_included(grid, &index, main_row) {
+                f(hr + main_row as usize);
+            }
+        }
+    }
+    for &r in &index.footer_rows {
+        f(hr + mr + r as usize);
+    }
+}
+
+/// Column span and row list for the delimited table, in writer order. Callers
+/// that stream cells ([`for_each_delimited_matrix_cell`]) take these first and
+/// never build the table itself.
+pub fn delimited_table_col_span_and_rows(
+    grid: &Grid,
+    options: &DelimitedExportOptions,
+) -> (usize, usize, Vec<usize>) {
+    let (col_start, col_end) = delimited_table_col_span(grid, options);
+    let mut rows = Vec::new();
+    for_each_delimited_row(grid, &mut |r| rows.push(r));
     (col_start, col_end, rows)
 }
 
@@ -1167,14 +1181,13 @@ fn export_delimited(
     let include_margins = options.include_margins;
     let row_key_col = options.include_row_label_column;
     let content = options.content;
-    let mr = grid.main_rows();
     let mc = grid.main_cols();
-    let _rm = MARGIN_COLS;
 
     // Trim leading/trailing all-empty margin columns (same span as `export_ascii_table`),
     // but always include the full main block: the last main column can hold fill/spill
     // output without a `main_cells` key, so `logical_col_has_content` may be false.
-    let (col_start, col_end, rows) = delimited_table_col_span_and_rows(grid, options);
+    let (col_start, col_end) = delimited_table_col_span(grid, options);
+    let index = grid.export_row_index();
     if include_headers {
         if include_margins {
             if row_key_col {
@@ -1225,59 +1238,176 @@ fn export_delimited(
     }
 
     let generic_rebase = if content == ExportContent::Generic {
-        let (dr, dc) = delimited_generic_rebase(
+        // The rebase counts the header rows before the first main row. Test
+        // main row 0 directly instead of searching a row list for it.
+        let has_first_main_row =
+            index.main_any.is_some() && delimited_main_row_included(grid, &index, 0);
+        let (dr, dc) = delimited_generic_rebase_counts(
             col_start,
             col_end,
             include_headers,
             row_key_col,
-            &rows,
+            index.header_rows.len(),
+            has_first_main_row,
         );
         Some((dr, dc))
     } else {
         None
     };
-    for r in rows {
-        if row_key_col {
-            let _ = write!(out, "{}", sheet_row_label(r, mr));
-            let _ = write!(out, "{delim}");
+    let mut writer = DelimitedWriter {
+        grid,
+        out,
+        delim,
+        col_start,
+        col_end,
+        row_key_col,
+        content,
+        generic_rebase,
+    };
+    for_each_delimited_row(grid, &mut |r| writer.row(r));
+}
+
+/// Writes a delimited export one row at a time, so no row list is held.
+struct DelimitedWriter<'a> {
+    grid: &'a Grid,
+    out: &'a mut dyn Write,
+    delim: char,
+    col_start: usize,
+    col_end: usize,
+    row_key_col: bool,
+    content: ExportContent,
+    generic_rebase: Option<(i32, i32)>,
+}
+
+impl DelimitedWriter<'_> {
+    fn row(&mut self, r: usize) {
+        if self.row_key_col {
+            let _ = write!(self.out, "{}", sheet_row_label(r, self.grid.main_rows()));
+            let _ = write!(self.out, "{}", self.delim);
         }
         let mut first = true;
-        for c in col_start..col_end {
+        for c in self.col_start..self.col_end {
             if !first {
-                let _ = write!(out, "{delim}");
+                let _ = write!(self.out, "{}", self.delim);
             }
             first = false;
-            let val = export_cell_text(grid, r, c, content, generic_rebase, true);
-            if delim == ',' && needs_csv_quoting(&val, delim) {
-                let _ = write!(out, "{}", csv_quote(&val));
+            let val = export_cell_text(self.grid, r, c, self.content, self.generic_rebase, true);
+            if self.delim == ',' && needs_csv_quoting(&val, self.delim) {
+                let _ = write!(self.out, "{}", csv_quote(&val));
             } else {
-                let _ = write!(out, "{}", val);
+                let _ = write!(self.out, "{}", val);
             }
         }
-        let _ = writeln!(out);
+        let _ = writeln!(self.out);
+    }
+}
+
+/// One field of the table [`delimited_export_matrix`] builds, in writer order.
+pub struct DelimitedMatrixCell<'a> {
+    /// Zero-based table row. Row 0 is the header row when `include_header_row`.
+    pub row: usize,
+    /// Zero-based column in the table.
+    pub col: usize,
+    /// Sheet logical row of a data cell; `HEADER_ROWS` on the header row.
+    pub logical_row: usize,
+    /// Global sheet column, or `None` for the row-label column.
+    pub global_col: Option<usize>,
+    /// Header or row-label text; `None` for a data cell, which the caller
+    /// renders with [`export_cell_text`] only if it needs the text.
+    pub text: Option<&'a str>,
+}
+
+/// Walk the delimited table one field at a time, in the order the writer emits
+/// it, so a large export never holds every cell. Take the span and rows from
+/// [`delimited_table_col_span_and_rows`].
+pub fn for_each_delimited_matrix_cell(
+    grid: &Grid,
+    options: &DelimitedExportOptions,
+    col_start: usize,
+    col_end: usize,
+    rows: &[usize],
+    f: &mut dyn FnMut(DelimitedMatrixCell<'_>),
+) {
+    let include_margins = options.include_margins;
+    let row_key_col = options.include_row_label_column;
+    let content = options.content;
+    let mr = grid.main_rows();
+    let mc = grid.main_cols();
+    let mut table_row = 0;
+    if options.include_header_row {
+        let mut col = 0;
+        if row_key_col {
+            f(DelimitedMatrixCell {
+                row: 0,
+                col: 0,
+                logical_row: HEADER_ROWS,
+                global_col: None,
+                text: Some(""),
+            });
+            col = 1;
+        }
+        for c in col_start..col_end {
+            let text = if include_margins {
+                delimited_marginal_header_token(grid, c, mc, content)
+            } else {
+                col_header_label_for_export(grid, c, mc, content)
+            };
+            f(DelimitedMatrixCell {
+                row: 0,
+                col,
+                logical_row: HEADER_ROWS,
+                global_col: Some(c),
+                text: Some(&text),
+            });
+            col += 1;
+        }
+        table_row = 1;
+    }
+    for &r in rows {
+        let mut col = 0;
+        if row_key_col {
+            let label = sheet_row_label(r, mr);
+            f(DelimitedMatrixCell {
+                row: table_row,
+                col: 0,
+                logical_row: r,
+                global_col: None,
+                text: Some(&label),
+            });
+            col = 1;
+        }
+        for c in col_start..col_end {
+            f(DelimitedMatrixCell {
+                row: table_row,
+                col,
+                logical_row: r,
+                global_col: Some(c),
+                text: None,
+            });
+            col += 1;
+        }
+        table_row += 1;
     }
 }
 
 /// Matrix of the same text [`export_tsv_with_options`] / [`export_delimited`] would write (one
 /// row per `Vec`, fields tab-separated in the original output). For ODS, this matches LibreOffice
 /// A1/row 1+ layout when a header row and row-key column are used.
+///
+/// This holds every cell, so large exports stream with
+/// [`for_each_delimited_matrix_cell`] instead.
 pub fn delimited_export_matrix(
     grid: &Grid,
     options: &DelimitedExportOptions,
 ) -> (Vec<Vec<String>>, usize, usize, Vec<usize>) {
-    let include_headers = options.include_header_row;
-    let include_margins = options.include_margins;
-    let row_key_col = options.include_row_label_column;
     let content = options.content;
-    let mr = grid.main_rows();
-    let mc = grid.main_cols();
     let (col_start, col_end, rows) = delimited_table_col_span_and_rows(grid, options);
     let generic_rebase = if content == ExportContent::Generic {
         let (dr, dc) = delimited_generic_rebase(
             col_start,
             col_end,
-            include_headers,
-            row_key_col,
+            options.include_header_row,
+            options.include_row_label_column,
             &rows,
         );
         Some((dr, dc))
@@ -1285,41 +1415,27 @@ pub fn delimited_export_matrix(
         None
     };
     let mut out: Vec<Vec<String>> = Vec::new();
-    if include_headers {
-        let mut line = Vec::new();
-        if include_margins {
-            if row_key_col {
-                line.push(String::new());
-            }
-            for c in col_start..col_end {
-                line.push(delimited_marginal_header_token(grid, c, mc, content));
-            }
-        } else {
-            if row_key_col {
-                line.push(String::new());
-            }
-            for c in col_start..col_end {
-                line.push(col_header_label_for_export(grid, c, mc, content));
-            }
+    for_each_delimited_matrix_cell(grid, options, col_start, col_end, &rows, &mut |cell| {
+        if out.len() <= cell.row {
+            out.resize_with(cell.row + 1, Vec::new);
         }
-        out.push(line);
-    }
-    for r in &rows {
-        let mut line = Vec::new();
-        if row_key_col {
-            line.push(sheet_row_label(*r, mr));
-        }
-        for c in col_start..col_end {
-            line.push(export_cell_text(
+        let text = match cell.text {
+            Some(text) => text.to_string(),
+            None => export_cell_text(
                 grid,
-                *r,
-                c,
+                cell.logical_row,
+                cell.global_col.expect("a data cell has a column"),
                 content,
                 generic_rebase,
                 true,
-            ));
-        }
-        out.push(line);
+            ),
+        };
+        out[cell.row].push(text);
+    });
+    // Rows with no field (an empty column span) are still rows in the table.
+    let table_rows = rows.len() + usize::from(options.include_header_row);
+    if out.len() < table_rows {
+        out.resize_with(table_rows, Vec::new);
     }
     (out, col_start, col_end, rows)
 }
@@ -1397,15 +1513,29 @@ fn odt_content_xml(grid: &Grid) -> String {
     s
 }
 
+/// First and last row [`row_order`] would list, without the summary or the
+/// list itself: the export index gives the header, footer and main spans.
 fn ascii_row_bounds(grid: &Grid) -> (usize, usize) {
     let hr = HEADER_ROWS;
     let mr = grid.main_rows();
-    let fr = FOOTER_ROWS;
-    let rows = row_order(grid, &grid.content_summary(), hr + mr + fr);
-    match (rows.first().copied(), rows.last().copied()) {
-        (Some(start), Some(end)) => (start, end + 1),
-        _ => (hr, hr + 1),
-    }
+    let index = grid.export_row_index();
+    let main = index.main_any;
+    let start = index
+        .header_rows
+        .first()
+        .map(|&r| r as usize)
+        .or_else(|| main.map(|(lo, _)| hr + lo as usize))
+        .or_else(|| index.footer_rows.first().map(|&r| hr + mr + r as usize))
+        .unwrap_or(hr);
+    let end = index
+        .footer_rows
+        .last()
+        .map(|&r| hr + mr + r as usize)
+        .or_else(|| main.map(|(_, hi)| hr + hi as usize))
+        .or_else(|| index.header_rows.last().map(|&r| r as usize))
+        .map(|last| last + 1)
+        .unwrap_or(hr + 1);
+    (start, end)
 }
 
 fn ascii_col_bounds(grid: &Grid) -> (usize, usize) {
@@ -1432,6 +1562,8 @@ fn odt_manifest_xml() -> String {
 }
 
 /// Min/max main **row** indices (0-based) with any main/margin content.
+/// The delimited writer tests each row instead; only tests read the bounds.
+#[cfg(test)]
 fn main_row_index_bounds_for_export(summary: &GridContentSummary) -> Option<(usize, usize)> {
     // Only consider main-block and right-margin cells when deciding the
     // contiguous main-row span for exports. Left-margin-only entries are
@@ -1624,6 +1756,9 @@ mod tests {
             row_order(&gb, &summary, 0),
             vec![hr - 1, hr, hr + 1, hr + 2, hr + 3, hr + 5]
         );
+        // The index-based bounds cover the same first and last listed row,
+        // without building the summary or the list.
+        assert_eq!(ascii_row_bounds(&gb), (hr - 1, hr + 6));
     }
 
     #[test]

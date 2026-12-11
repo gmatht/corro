@@ -324,6 +324,36 @@ pub trait GridImpl {
     fn logical_row_has_content(&self, r: usize) -> bool;
     fn logical_col_has_content(&self, c: usize) -> bool;
 
+    /// Row occupancy for a streaming export: header and footer rows and
+    /// main-row bounds, with no list of the main rows. Default: taken from
+    /// [`Self::content_summary`]; `Grid` reads its index instead.
+    fn export_row_index(&self) -> ExportRowIndex {
+        let summary = self.content_summary();
+        ExportRowIndex {
+            header_rows: summary.header_rows,
+            footer_rows: summary.footer_rows,
+            main_any: summary
+                .main_rows_all
+                .first()
+                .zip(summary.main_rows_all.last())
+                .map(|(&lo, &hi)| (lo as u32, hi as u32)),
+            main_main_right: summary
+                .main_rows_main_right
+                .first()
+                .zip(summary.main_rows_main_right.last())
+                .map(|(&lo, &hi)| (lo as u32, hi as u32)),
+        }
+    }
+
+    /// Does this main row hold a main or right-margin cell?
+    /// Default: a search of [`Self::content_summary`]; `Grid` reads its bitmap.
+    fn main_row_has_main_or_right(&self, row: u32) -> bool {
+        self.content_summary()
+            .main_rows_main_right
+            .binary_search(&(row as usize))
+            .is_ok()
+    }
+
     // Iteration
     fn iter_nonempty(&self) -> Box<dyn Iterator<Item = (CellAddr, String)> + '_>;
 
@@ -718,6 +748,16 @@ impl GridBox {
         self.inner.content_summary()
     }
 
+    /// Row occupancy for a streaming delimited export: no row list.
+    pub fn export_row_index(&self) -> crate::grid::ExportRowIndex {
+        self.inner.export_row_index()
+    }
+
+    /// Does this main row hold a main or right-margin cell?
+    pub fn main_row_has_main_or_right(&self, row: u32) -> bool {
+        self.inner.main_row_has_main_or_right(row)
+    }
+
     pub fn suspend_auto_fit(&mut self) {
         self.inner.suspend_auto_fit()
     }
@@ -813,6 +853,22 @@ pub struct GridContentSummary {
     pub main_rows_main_right: Vec<usize>,
     /// Sorted footer-band row ids with content.
     pub footer_rows: Vec<u32>,
+}
+
+/// Row occupancy for an export that writes rows as it finds them.
+///
+/// The main rows are not listed. A caller tests one row at a time, so a
+/// 60M-row sheet needs no row list.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExportRowIndex {
+    /// Header-band row ids with content, ascending.
+    pub header_rows: Vec<u32>,
+    /// Footer-band row ids with content, ascending.
+    pub footer_rows: Vec<u32>,
+    /// First and last main row with main, left or right content.
+    pub main_any: Option<(u32, u32)>,
+    /// First and last main row with main or right content.
+    pub main_main_right: Option<(u32, u32)>,
 }
 
 /// Precomputed iteration strategy for one main-region range scan
@@ -1408,6 +1464,44 @@ impl Grid {
             main_rows_main_right: main_right,
             footer_rows,
         }
+    }
+
+    /// Row occupancy for a streaming export. One pass over the index, and no
+    /// list of the main rows: an 8 MiB bitmap answers a row test.
+    pub fn export_row_index(&self) -> ExportRowIndex {
+        let main_any = Self::row_span(
+            self.main_row_counts
+                .iter()
+                .chain(self.left_row_counts.keys().copied())
+                .chain(self.right_row_counts.keys().copied()),
+        );
+        let main_main_right = Self::row_span(
+            self.main_row_counts
+                .iter()
+                .chain(self.right_row_counts.keys().copied()),
+        );
+        ExportRowIndex {
+            header_rows: self.header_row_counts.keys().copied().collect(),
+            footer_rows: self.footer_row_counts.keys().copied().collect(),
+            main_any,
+            main_main_right,
+        }
+    }
+
+    fn row_span(rows: impl Iterator<Item = u32>) -> Option<(u32, u32)> {
+        let mut span: Option<(u32, u32)> = None;
+        for row in rows {
+            span = Some(match span {
+                None => (row, row),
+                Some((lo, hi)) => (lo.min(row), hi.max(row)),
+            });
+        }
+        span
+    }
+
+    /// Does this main row hold a main or right-margin cell?
+    pub fn main_row_has_main_or_right(&self, row: u32) -> bool {
+        self.main_row_counts.contains(row) || self.right_row_counts.contains_key(&row)
     }
 
     // ------------------------------------------------------------------
@@ -2531,6 +2625,14 @@ impl GridImpl for Grid {
 
     fn mark_spills_stale(&mut self) {
         Grid::mark_spills_stale(self)
+    }
+
+    fn export_row_index(&self) -> ExportRowIndex {
+        Grid::export_row_index(self)
+    }
+
+    fn main_row_has_main_or_right(&self, row: u32) -> bool {
+        Grid::main_row_has_main_or_right(self, row)
     }
 
     fn iter_nonempty(&self) -> Box<dyn Iterator<Item = (CellAddr, String)> + '_> {
