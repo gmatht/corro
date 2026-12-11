@@ -577,6 +577,7 @@ mod tests {
         let mut s = Store::<u64>::new();
         assert!(!s.grow_to(Store::<u64>::max_elems() + 1));
         assert_eq!(s.len(), 0);
+        assert_eq!(s.mapped_bytes(), 0);
     }
 
     #[test]
@@ -584,11 +585,7 @@ mod tests {
         let mut s = Store::<u64>::new();
         // Pretend every region the u32 index can reach is already mapped: the
         // 4096th region is where the old `usize` capacity wrapped to 0.
-        let region_elems = REGION_BYTES / SLOT_BYTES;
-        for _ in 0..(u32::MAX as usize / region_elems + 1) {
-            s.regions.push(Region { base: 0 });
-        }
-        assert_eq!(s.regions.len(), 4096);
+        s.regions = vec![Region { base: 0 }; 4096];
         // 4096 regions are 2^32 slots and 32 GiB: neither fits a 32-bit usize.
         assert_eq!(s.capacity(), 1u64 << 32);
         assert_eq!(s.mapped_bytes(), 32 * 1024 * 1024 * 1024);
@@ -598,16 +595,6 @@ mod tests {
         assert_eq!(s.regions.len(), 4096);
         // The placeholder regions are not real mappings: skip the unmaps.
         std::mem::forget(s);
-    }
-
-    #[test]
-    fn grow_to_past_the_u32_limit_fails_without_mapping() {
-        let mut s = Store::<u64>::new();
-        if let Some(too_many) = Store::<u64>::max_elems().checked_add(1) {
-            assert!(!s.grow_to(too_many));
-        }
-        assert_eq!(s.mapped_bytes(), 0);
-        assert_eq!(s.len(), 0);
     }
 
     #[test]

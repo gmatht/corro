@@ -3021,6 +3021,44 @@ mod tests {
             .any(|&(_, col)| col.to_global(mc) == c)
     }
 
+    /// The row bitmap must answer exactly like the row map it replaced, on
+    /// both sides of the dense boundary.
+    #[test]
+    fn main_rows_matches_a_plain_row_set() {
+        let mut rows = MainRows::default();
+        let mut model = BTreeSet::new();
+        let mut state: u32 = 0x9e37_79b9;
+        let mut next = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            state
+        };
+        for _ in 0..20_000 {
+            let pick = next();
+            let row = match pick % 4 {
+                0 => pick % 1000,
+                1 => MAIN_ROWS_DENSE - 1 - pick % 64,
+                2 => MAIN_ROWS_DENSE + pick % 64,
+                _ => pick % MAIN_ROWS_DENSE,
+            };
+            if pick & 0x100 == 0 {
+                rows.clear_row(row);
+                model.remove(&row);
+            } else {
+                rows.set(row);
+                model.insert(row);
+            }
+            assert_eq!(rows.contains(row), model.contains(&row), "row {row}");
+        }
+        assert_eq!(
+            rows.iter().collect::<Vec<u32>>(),
+            model.iter().copied().collect::<Vec<u32>>()
+        );
+        assert_eq!(rows.max(), model.iter().next_back().copied());
+        rows.clear();
+        assert_eq!(rows.max(), None);
+        assert_eq!(rows.iter().count(), 0);
+    }
+
     fn assert_occupancy_matches_brute_force(g: &Grid) {
         // Sample every region boundary: header rows, main rows, footer rows,
         // plus one past each boundary.
