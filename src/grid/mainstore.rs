@@ -381,7 +381,7 @@ impl MainStore {
     }
 
     /// Bytes of the dense-slot and tag stores that are mapped.
-    pub fn mapped_bytes(&self) -> usize {
+    pub fn mapped_bytes(&self) -> u64 {
         self.words.mapped_bytes()
             + self.tags.mapped_bytes()
             + self.arena.bytes.mapped_bytes()

@@ -147,8 +147,12 @@ impl<T: Slot> Store<T> {
     }
 
     /// The largest number of slots this store can address.
+    ///
+    /// The division is in `u64`: `MAX_TOTAL_BYTES as usize` truncates on a
+    /// 32-bit build (it is 2^35 - 8), which made the limit 536M slots instead
+    /// of the `u32::MAX` the index can address.
     pub const fn max_elems() -> usize {
-        MAX_TOTAL_BYTES as usize / SLOT_BYTES
+        (MAX_TOTAL_BYTES / SLOT_BYTES as u64) as usize
     }
 
     /// The 64-bit base address of the first mapped region, or 0.
@@ -160,8 +164,11 @@ impl<T: Slot> Store<T> {
     }
 
     /// Bytes mapped so far.
-    pub fn mapped_bytes(&self) -> usize {
-        self.regions.len() * REGION_BYTES
+    ///
+    /// `u64`, for the same reason as `capacity()`: 4096 regions are 32 GiB,
+    /// which a 32-bit `usize` cannot hold (it wrapped to 0).
+    pub fn mapped_bytes(&self) -> u64 {
+        self.regions.len() as u64 * REGION_BYTES as u64
     }
 
     /// Slots in use.
@@ -171,8 +178,12 @@ impl<T: Slot> Store<T> {
     }
 
     /// Slots mapped so far (the region capacity, not the used length).
-    fn capacity(&self) -> usize {
-        self.regions.len() * self.region_elems
+    ///
+    /// `u64`: 4096 regions hold 2^32 slots, which does not fit a 32-bit
+    /// `usize`. As a `usize` this wrapped to 0, and `ensure` then mapped
+    /// regions without end.
+    fn capacity(&self) -> u64 {
+        self.regions.len() as u64 * self.region_elems as u64
     }
 
     /// Map regions until `n` slots are available. False if `n` is above
@@ -181,7 +192,7 @@ impl<T: Slot> Store<T> {
         if n > Self::max_elems() {
             return false;
         }
-        while self.capacity() < n {
+        while self.capacity() < n as u64 {
             let Some(base) = map_region(REGION_BYTES) else {
                 return false;
             };
@@ -541,7 +552,7 @@ mod tests {
         for i in 0..total {
             assert!(s.set(i as u32, i as u64));
         }
-        assert_eq!(s.mapped_bytes(), 2 * REGION_BYTES);
+        assert_eq!(s.mapped_bytes(), 2 * REGION_BYTES as u64);
         for i in (region - 2)..total {
             assert_eq!(s.get(i as u32), Some(i as u64));
         }
@@ -565,6 +576,37 @@ mod tests {
         assert_eq!(Store::<u64>::max_elems(), u32::MAX as usize);
         let mut s = Store::<u64>::new();
         assert!(!s.grow_to(Store::<u64>::max_elems() + 1));
+        assert_eq!(s.len(), 0);
+    }
+
+    #[test]
+    fn capacity_at_4096_regions_does_not_wrap() {
+        let mut s = Store::<u64>::new();
+        // Pretend every region the u32 index can reach is already mapped: the
+        // 4096th region is where the old `usize` capacity wrapped to 0.
+        let region_elems = REGION_BYTES / SLOT_BYTES;
+        for _ in 0..(u32::MAX as usize / region_elems + 1) {
+            s.regions.push(Region { base: 0 });
+        }
+        assert_eq!(s.regions.len(), 4096);
+        // 4096 regions are 2^32 slots and 32 GiB: neither fits a 32-bit usize.
+        assert_eq!(s.capacity(), 1u64 << 32);
+        assert_eq!(s.mapped_bytes(), 32 * 1024 * 1024 * 1024);
+        // The top of the u32 range is covered, so `ensure` maps nothing and
+        // returns. With the wrapped capacity of 0 it looped without end.
+        assert!(s.ensure(Store::<u64>::max_elems()));
+        assert_eq!(s.regions.len(), 4096);
+        // The placeholder regions are not real mappings: skip the unmaps.
+        std::mem::forget(s);
+    }
+
+    #[test]
+    fn grow_to_past_the_u32_limit_fails_without_mapping() {
+        let mut s = Store::<u64>::new();
+        if let Some(too_many) = Store::<u64>::max_elems().checked_add(1) {
+            assert!(!s.grow_to(too_many));
+        }
+        assert_eq!(s.mapped_bytes(), 0);
         assert_eq!(s.len(), 0);
     }
 
