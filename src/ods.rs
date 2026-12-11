@@ -327,15 +327,8 @@ pub fn export_ods_bytes_with_options(
     grid: &Grid,
     options: &DelimitedExportOptions,
 ) -> Result<Vec<u8>, OdsError> {
-    let (matrix, col_start, col_end, data_rows) = export::delimited_export_matrix(grid, options);
-    let content_xml = ods_content_xml_tsv_shaped(
-        grid,
-        &matrix,
-        &options,
-        col_start,
-        col_end,
-        &data_rows,
-    );
+    let (col_start, col_end, data_rows) = export::delimited_table_col_span_and_rows(grid, options);
+    let content_xml = ods_content_xml_tsv_shaped(grid, options, col_start, col_end, &data_rows);
     let header_ods_rows = if options.include_header_row { 1 } else { 0 };
     let row_key_cols = if options.include_row_label_column { 1 } else { 0 };
     let sidecar = corro_ods_layout_tsv_parity(
@@ -631,25 +624,28 @@ impl OdsStyleRegistry {
 /// (sheet tab in Calc); `None` keeps the legacy single-table export (no `table:name` attribute).
 fn ods_table_fragment_tsv_shaped(
     grid: &Grid,
-    matrix: &[Vec<String>],
     options: &DelimitedExportOptions,
     col_start: usize,
+    col_end: usize,
     data_rows: &[usize],
     column_style_naming: OdsColumnStyleNaming,
     table_name: Option<&str>,
 ) -> (String, String) {
     let export_content = options.content;
+    // Reuse the span and row list the caller already built: rebuilding them
+    // here held a second copy of every exported row.
     let generic_tsv_rebase = if export_content == ExportContent::Generic {
-        Some(export::delimited_options_generic_rebase(grid, options))
+        Some(export::delimited_layout_generic_rebase(
+            col_start,
+            col_end,
+            options.include_header_row,
+            options.include_row_label_column,
+            data_rows,
+        ))
     } else {
         None
     };
-    let tc = matrix
-        .iter()
-        .map(|r| r.len())
-        .max()
-        .unwrap_or(1)
-        .max(1);
+    let tc = (col_end - col_start + usize::from(options.include_row_label_column)).max(1);
     let mut s = String::new();
     let mut styles = OdsStyleRegistry::default();
     let last_display_main_row = data_rows
@@ -681,38 +677,64 @@ fn ods_table_fragment_tsv_shaped(
     }
 
     let rk: usize = if options.include_row_label_column { 1 } else { 0 };
-    for (i, row) in matrix.iter().enumerate() {
-        s.push_str("<table:table-row>");
-        for j in 0..tc {
-            let cell_str = row.get(j).map(|s| s.as_str()).unwrap_or("");
-            if options.include_header_row && i == 0 {
-                s.push_str(&ods_cell_from_export_matrix_string(cell_str, export_content));
-            } else if options.include_row_label_column && j < rk {
-                s.push_str(&ods_cell_from_export_matrix_string(cell_str, export_content));
-            } else {
-                let data_i = if options.include_header_row { i - 1 } else { i };
-                let logical = data_rows.get(data_i).copied().unwrap_or(HEADER_ROWS);
-                let global = col_start + j.saturating_sub(rk);
-                let flags = ods_tui_flags(
-                    grid,
-                    logical,
-                    global,
-                    last_display_main_row,
-                    export_main_has_left,
-                    export_has_right_margin,
-                );
-                s.push_str(&ods_cell_xml(
-                    grid,
-                    logical,
-                    global,
-                    export_content,
-                    generic_tsv_rebase,
-                    &mut styles,
-                    flags,
-                ));
-            }
+    if tc == 1 && col_end == col_start && rk == 0 {
+        // No fields: the old one-column matrix put one empty cell in each row.
+        let table_rows = data_rows.len() + usize::from(options.include_header_row);
+        for _ in 0..table_rows {
+            s.push_str("<table:table-row><table:table-cell/></table:table-row>");
         }
-        s.push_str("</table:table-row>");
+    } else {
+        let mut open: Option<usize> = None;
+        export::for_each_delimited_matrix_cell(
+            grid,
+            options,
+            col_start,
+            col_end,
+            data_rows,
+            &mut |cell| {
+                if open != Some(cell.row) {
+                    if open.is_some() {
+                        s.push_str("</table:table-row>");
+                    }
+                    s.push_str("<table:table-row>");
+                    open = Some(cell.row);
+                }
+                if options.include_header_row && cell.row == 0 {
+                    s.push_str(&ods_cell_from_export_matrix_string(
+                        cell.text.unwrap_or(""),
+                        export_content,
+                    ));
+                } else if rk == 1 && cell.col == 0 {
+                    s.push_str(&ods_cell_from_export_matrix_string(
+                        cell.text.unwrap_or(""),
+                        export_content,
+                    ));
+                } else {
+                    let logical = cell.logical_row;
+                    let global = cell.global_col.unwrap_or(col_start);
+                    let flags = ods_tui_flags(
+                        grid,
+                        logical,
+                        global,
+                        last_display_main_row,
+                        export_main_has_left,
+                        export_has_right_margin,
+                    );
+                    s.push_str(&ods_cell_xml(
+                        grid,
+                        logical,
+                        global,
+                        export_content,
+                        generic_tsv_rebase,
+                        &mut styles,
+                        flags,
+                    ));
+                }
+            },
+        );
+        if open.is_some() {
+            s.push_str("</table:table-row>");
+        }
     }
     s.push_str("</table:table>");
     (s, styles.xml())
@@ -729,7 +751,7 @@ fn ods_workbook_content_xml_tsv_shaped(
 
     for (si, sheet) in workbook.sheets.iter().enumerate() {
         let g = &sheet.state.grid;
-        let (matrix, col_start, col_end, data_rows) = export::delimited_export_matrix(g, options);
+        let (col_start, col_end, data_rows) = export::delimited_table_col_span_and_rows(g, options);
         let header_ods_rows = if options.include_header_row { 1 } else { 0 };
         let row_key_cols = if options.include_row_label_column { 1 } else { 0 };
         blocks.push(corro_ods_layout_tsv_parity_block_lines(
@@ -741,12 +763,7 @@ fn ods_workbook_content_xml_tsv_shaped(
             g.main_cols(),
         ));
 
-        let tc = matrix
-            .iter()
-            .map(|r| r.len())
-            .max()
-            .unwrap_or(1)
-            .max(1);
+        let tc = (col_end - col_start + row_key_cols).max(1);
         let naming = OdsColumnStyleNaming::Sheet(si);
         column_styles.push_str(&ods_column_styles_tsv(
             g,
@@ -765,9 +782,9 @@ fn ods_workbook_content_xml_tsv_shaped(
         };
         let (table, styles) = ods_table_fragment_tsv_shaped(
             g,
-            &matrix,
             options,
             col_start,
+            col_end,
             &data_rows,
             naming,
             Some(&title),
@@ -782,22 +799,17 @@ fn ods_workbook_content_xml_tsv_shaped(
     (content, corro_ods_layout_v2(&blocks))
 }
 
-/// TSV/CSV default layout: one ODF table row per matrix row, same column count as
-/// [export::delimited_export_matrix] (synthetic header + row key + grid columns).
+/// TSV/CSV default layout: one ODF table row per exported row, same column count as
+/// [export::for_each_delimited_matrix_cell] (synthetic header + row key + grid
+/// columns). Cells stream: no matrix is built.
 fn ods_content_xml_tsv_shaped(
     grid: &Grid,
-    matrix: &[Vec<String>],
     options: &DelimitedExportOptions,
     col_start: usize,
-    _col_end: usize,
+    col_end: usize,
     data_rows: &[usize],
 ) -> String {
-    let tc = matrix
-        .iter()
-        .map(|r| r.len())
-        .max()
-        .unwrap_or(1)
-        .max(1);
+    let tc = (col_end - col_start + usize::from(options.include_row_label_column)).max(1);
     let column_styles = ods_column_styles_tsv(
         grid,
         tc,
@@ -807,9 +819,9 @@ fn ods_content_xml_tsv_shaped(
     );
     let (table, cell_styles) = ods_table_fragment_tsv_shaped(
         grid,
-        matrix,
         options,
         col_start,
+        col_end,
         data_rows,
         OdsColumnStyleNaming::Legacy,
         None,
