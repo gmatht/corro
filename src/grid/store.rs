@@ -82,42 +82,6 @@ struct Region {
     base: u64,
 }
 
-/// A local copy of one mapped region, used only when
-/// `CORRO_STORE_ACCESS=cache`. One bulk copy in, then plain loads; writes stay
-/// in the buffer until the region changes or the store is dropped.
-#[cfg(p32l64)]
-#[derive(Default)]
-struct RegionCache {
-    base: u64,
-    region: usize,
-    bytes: Vec<u8>,
-    dirty: bool,
-    loaded: bool,
-}
-
-#[cfg(p32l64)]
-impl RegionCache {
-    fn prepare(&mut self, base: u64, ri: usize) {
-        if self.loaded && self.region == ri {
-            return;
-        }
-        self.flush();
-        self.bytes.resize(REGION_BYTES, 0);
-        bulk_read(base, &mut self.bytes);
-        self.base = base;
-        self.region = ri;
-        self.loaded = true;
-        self.dirty = false;
-    }
-
-    fn flush(&mut self) {
-        if self.dirty && self.loaded {
-            bulk_write(self.base, &self.bytes);
-            self.dirty = false;
-        }
-    }
-}
-
 /// A growable, index-addressed store of 8-byte slots.
 pub struct Store<T: Slot> {
     regions: Vec<Region>,
@@ -126,8 +90,14 @@ pub struct Store<T: Slot> {
     shift: u32,
     /// Elements in use. `get` and `set` reject an index at or above this.
     len: usize,
+    /// P32L64 only: the address of this store's own slab of the launcher
+    /// window, or 0 when it uses the shared per-region path. `slab_done`
+    /// means this store has given up its slab and keeps per-region bases, so
+    /// its regions are never a mix of both layouts.
     #[cfg(p32l64)]
-    cache: std::cell::RefCell<RegionCache>,
+    slab: u64,
+    #[cfg(p32l64)]
+    slab_done: bool,
     _slot: PhantomData<T>,
 }
 
@@ -141,7 +111,9 @@ impl<T: Slot> Store<T> {
             shift: region_elems.trailing_zeros(),
             len: 0,
             #[cfg(p32l64)]
-            cache: std::cell::RefCell::new(RegionCache::default()),
+            slab: 0,
+            #[cfg(p32l64)]
+            slab_done: false,
             _slot: PhantomData,
         }
     }
@@ -193,6 +165,14 @@ impl<T: Slot> Store<T> {
             return false;
         }
         while self.capacity() < n as u64 {
+            // On P32L64 a store maps its own slab in order, so region `r`
+            // sits at `slab + r * REGION_BYTES`. A store that cannot take a
+            // slab uses the shared per-region path, which records every base.
+            #[cfg(p32l64)]
+            let Some(base) = self.map_next_region() else {
+                return false;
+            };
+            #[cfg(not(p32l64))]
             let Some(base) = map_region(REGION_BYTES) else {
                 return false;
             };
@@ -253,35 +233,58 @@ impl<T: Slot> Store<T> {
         self.region_set_word(region, off, value.to_word());
     }
 
-    /// Read a word from a mapped region. The default is one `mov` with the
-    /// full 64-bit address in a register (the x32 ABI keeps 64-bit
-    /// registers). `CORRO_STORE_ACCESS=cache` copies the region instead.
+    /// P32L64: a slab store's base comes from the region number, so the
+    /// per-slot access needs no table lookup. A store without a slab (the
+    /// window was full or missing) reads the base it recorded instead.
+    #[cfg(p32l64)]
+    #[inline(always)]
+    fn region_base(&self, region: usize) -> u64 {
+        let slab = self.slab;
+        if slab != 0 {
+            slab + (region as u64) * REGION_BYTES as u64
+        } else {
+            self.regions[region].base
+        }
+    }
+
+    /// Read one word with its full 64-bit address in a register (the x32 ABI
+    /// keeps 64-bit registers), so one `mov` and no call.
     #[cfg(p32l64)]
     #[inline]
     fn region_word(&self, region: usize, off: usize) -> u64 {
-        let base = self.regions[region].base;
-        if access() == Access::Inline {
-            return far_load(base + off as u64);
-        }
-        let mut cache = self.cache.borrow_mut();
-        cache.prepare(base, region);
-        let mut word = [0u8; 8];
-        word.copy_from_slice(&cache.bytes[off..off + 8]);
-        u64::from_ne_bytes(word)
+        far_load(self.region_base(region) + off as u64)
     }
 
     #[cfg(p32l64)]
     #[inline]
     fn region_set_word(&self, region: usize, off: usize, value: u64) {
-        let base = self.regions[region].base;
-        if access() == Access::Inline {
-            far_store(base + off as u64, value);
-            return;
+        far_store(self.region_base(region) + off as u64, value);
+    }
+
+    /// Map this store's next region.
+    ///
+    /// The choice is made once and kept: a store either lives in one slab or
+    /// uses per-region bases. Mixing the two would let `region_base` compute
+    /// a slab address for a region that is not in the slab.
+    #[cfg(p32l64)]
+    fn map_next_region(&mut self) -> Option<u64> {
+        if self.slab == 0 && !self.slab_done {
+            match reserve_slab() {
+                Some(slab) => self.slab = slab,
+                None => self.slab_done = true,
+            }
         }
-        let mut cache = self.cache.borrow_mut();
-        cache.prepare(base, region);
-        cache.bytes[off..off + 8].copy_from_slice(&value.to_ne_bytes());
-        cache.dirty = true;
+        if self.slab != 0 {
+            let at = self.slab + (self.regions.len() as u64) * REGION_BYTES as u64;
+            if let Some(got) = map_at_exact(at, REGION_BYTES) {
+                return Some(got);
+            }
+            // This slab will not map: keep the regions already in it and let
+            // the shared per-region path place the rest, for good.
+            self.slab = 0;
+            self.slab_done = true;
+        }
+        map_region(REGION_BYTES)
     }
 
     /// Read a word from a mapped region.
@@ -329,8 +332,6 @@ impl<T: Slot> fmt::Debug for Store<T> {
 
 impl<T: Slot> Drop for Store<T> {
     fn drop(&mut self) {
-        #[cfg(p32l64)]
-        self.cache.borrow_mut().flush();
         for r in &self.regions {
             unmap_region(r.base, REGION_BYTES);
         }
@@ -341,60 +342,105 @@ impl<T: Slot> Drop for Store<T> {
 // The mapping and the slot access, split by pointer width.
 // ---------------------------------------------------------------------------
 
-/// Map one region. Returns its 64-bit base address.
+/// P32L64: one slab of the launcher window per store. A store's regions are
+/// contiguous inside its slab, so region `r` is at `slab + r * REGION_BYTES`
+/// and a slot access needs no region-table load.
 ///
-/// With `CORRO_STORE_HIMEM=base:size` the region comes from that window, at a
-/// fixed address above 4 GiB that the launcher (`lowstart --store-gap=MiB`)
-/// reserved. Without it, or when the window is full or blocked, the region is
-/// mapped anywhere; under `--reserve-high` that fails and the caller keeps
-/// sparse chunks. The window's base is reported by [`Store::base`].
+/// The slab is as large as a store can grow ([`MAX_TOTAL_BYTES`]), so this
+/// adds no per-store limit. It is address space only: the launcher reserved
+/// the window PROT_NONE, and a region is mapped when the store first uses it.
 #[cfg(p32l64)]
-fn map_region(bytes: usize) -> Option<u64> {
-    use std::sync::Mutex;
+const SLAB_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 
-    extern "C" {
-        /// LP64 half of the x32on64 link: a mapping whose address is returned
-        /// in 8 bytes, because a 4-byte pointer cannot hold it.
-        fn corro_store_map(len: u64) -> u64;
-        fn corro_store_map_at(base: u64, len: u64) -> u64;
-    }
+/// A window must hold this many slabs before any store takes one, so the
+/// stores that follow still get their share. A smaller window (the launcher's
+/// old 32 GiB one) keeps every store on the per-region path, exactly as
+/// before: no store is ever capped by the slab layout.
+#[cfg(p32l64)]
+const SLABS_MIN_WINDOW: u64 = 4 * SLAB_BYTES;
 
-    struct Window {
-        base: u64,
-        end: u64,
-        cursor: u64,
-        seen: bool,
-    }
-    static WINDOW: Mutex<Window> = Mutex::new(Window {
-        base: 0,
-        end: 0,
-        cursor: 0,
-        seen: false,
-    });
+/// Space kept above the slabs for stores that cannot take one.
+#[cfg(p32l64)]
+const FALLBACK_BYTES: u64 = 1 << 30;
 
+/// Slabs grow up from the bottom of the window, single regions down from the
+/// top, so the two never meet.
+#[cfg(p32l64)]
+struct Window {
+    lo: u64,
+    hi: u64,
+    size: u64,
+    seen: bool,
+}
+
+#[cfg(p32l64)]
+static WINDOW: std::sync::Mutex<Window> = std::sync::Mutex::new(Window {
+    lo: 0,
+    hi: 0,
+    size: 0,
+    seen: false,
+});
+
+/// The window with its cursors filled in on first use. `None` when
+/// `CORRO_STORE_HIMEM` names no window.
+#[cfg(p32l64)]
+fn window() -> Option<std::sync::MutexGuard<'static, Window>> {
     let mut w = WINDOW.lock().ok()?;
     if !w.seen {
         w.seen = true;
         if let Some((base, size)) = himem_window() {
-            w.base = base;
-            w.cursor = base;
-            w.end = base.saturating_add(size);
+            w.lo = base;
+            w.hi = base.saturating_add(size);
+            w.size = size;
         }
     }
-    if w.base != 0 {
-        let start = w.cursor;
-        let end = start.checked_add(bytes as u64)?;
-        if end > w.end {
-            return None;
-        }
-        let got = unsafe { corro_store_map_at(start, bytes as u64) };
-        if got != start {
-            return None;
-        }
-        w.cursor = end;
-        return Some(start);
+    (w.hi != 0).then_some(w)
+}
+
+/// Take one slab of window address space for a store. Nothing is mapped yet.
+#[cfg(p32l64)]
+fn reserve_slab() -> Option<u64> {
+    let mut w = window()?;
+    if w.size < SLABS_MIN_WINDOW {
+        return None;
     }
-    drop(w);
+    let start = w.lo;
+    let end = start.checked_add(SLAB_BYTES)?;
+    if end > w.hi.saturating_sub(FALLBACK_BYTES) {
+        return None;
+    }
+    w.lo = end;
+    Some(start)
+}
+
+/// Map one region at an exact address inside the launcher window.
+#[cfg(p32l64)]
+fn map_at_exact(base: u64, bytes: usize) -> Option<u64> {
+    extern "C" {
+        fn corro_store_map_at(base: u64, len: u64) -> u64;
+    }
+    let got = unsafe { corro_store_map_at(base, bytes as u64) };
+    (got != 0 && got == base).then_some(got)
+}
+
+/// Map one region from the shared part of the window, or anywhere when there
+/// is no window. Only a store that could not take a slab uses this.
+#[cfg(p32l64)]
+fn map_region(bytes: usize) -> Option<u64> {
+    extern "C" {
+        /// LP64 half of the x32on64 link: a mapping whose address is returned
+        /// in 8 bytes, because a 4-byte pointer cannot hold it.
+        fn corro_store_map(len: u64) -> u64;
+    }
+    if let Some(mut w) = window() {
+        let start = w.hi.checked_sub(bytes as u64)?;
+        if start < w.lo {
+            return None;
+        }
+        let got = map_at_exact(start, bytes)?;
+        w.hi = start;
+        return Some(got);
+    }
     let base = unsafe { corro_store_map(bytes as u64) };
     (base != 0).then_some(base)
 }
@@ -459,35 +505,6 @@ fn unmap_region(base: u64, bytes: usize) {
         if let Ok(layout) = std::alloc::Layout::from_size_align(bytes, 8) {
             std::alloc::dealloc(base as usize as *mut u8, layout);
         }
-    }
-}
-
-/// How a P32L64 run reaches the mapped slots: `inline` (the default, one
-/// `mov` per word) or `cache` (`CORRO_STORE_ACCESS=cache`, one copy per
-/// 8 MiB region).
-#[cfg(p32l64)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Access {
-    Inline,
-    Cache,
-}
-
-#[cfg(p32l64)]
-fn access() -> Access {
-    use std::sync::OnceLock;
-    static ACCESS: OnceLock<Access> = OnceLock::new();
-    *ACCESS.get_or_init(|| match std::env::var("CORRO_STORE_ACCESS").as_deref() {
-        Ok("cache") => Access::Cache,
-        _ => Access::Inline,
-    })
-}
-
-/// The mode in force, for the store accounting line.
-#[cfg(p32l64)]
-pub fn access_mode() -> &'static str {
-    match access() {
-        Access::Inline => "inline",
-        Access::Cache => "cache",
     }
 }
 
@@ -623,22 +640,4 @@ mod tests {
             assert_eq!(s.get(i as u32), Some(0));
         }
     }
-}
-
-/// Copy a whole region out of the mapping in one call (P32L64, cache mode).
-#[cfg(p32l64)]
-fn bulk_read(base: u64, out: &mut [u8]) {
-    extern "C" {
-        fn corro_store_read_bulk(base: u64, off: u64, dst: *mut u8, len: u64);
-    }
-    unsafe { corro_store_read_bulk(base, 0, out.as_mut_ptr(), out.len() as u64) }
-}
-
-/// Copy a whole region into the mapping in one call (P32L64, cache mode).
-#[cfg(p32l64)]
-fn bulk_write(base: u64, bytes: &[u8]) {
-    extern "C" {
-        fn corro_store_write_bulk(base: u64, off: u64, src: *const u8, len: u64);
-    }
-    unsafe { corro_store_write_bulk(base, 0, bytes.as_ptr(), bytes.len() as u64) }
 }

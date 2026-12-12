@@ -424,18 +424,21 @@ impl MainStore {
         if value.is_empty() {
             return self.remove(row, col);
         }
-        // One read serves both the old value and the occupancy test: every
-        // tag that is not empty decodes to a value.
-        let old = self.get(row, col).map(|c| c.to_string());
-        let cell_was_empty = old.is_none();
         let (tag, word) = self.encode(value);
         let (band_i, col_chunk, idx) = split(row, col);
+        // One read serves both the old value and the occupancy test: every
+        // tag that is not empty decodes to a value.  The read happens on the
+        // chunk this insert already found, so one cell costs one directory
+        // lookup instead of one in `get` and one here.
+        let old;
         {
             let MainStore {
                 ref mut bands,
                 ref mut words,
                 ref mut tags,
                 ref mut free,
+                ref arena,
+                ref escapes,
                 ..
             } = *self;
             let band = bands.entry(band_i).or_default();
@@ -443,6 +446,9 @@ impl MainStore {
                 .cols
                 .entry(col_chunk)
                 .or_insert_with(|| Chunk::Small(Vec::new()));
+            let (otag, oword) = read_cell(chunk, words, tags, idx);
+            old = decode(arena, escapes, otag, oword).map(|c| c.to_string());
+            let cell_was_empty = old.is_none();
             match chunk {
                 Chunk::Small(v) => small_set(v, idx, tag, word),
                 Chunk::Dense { block, used } => {
@@ -472,9 +478,9 @@ impl MainStore {
                     }
                 }
             }
-        }
-        if cell_was_empty {
-            self.len += 1;
+            if cell_was_empty {
+                self.len += 1;
+            }
         }
         old
     }
@@ -572,6 +578,43 @@ impl MainStore {
         })
     }
 
+    /// Walk the address of every stored cell in `(row, col)` order, without
+    /// decoding its value.  The occupancy pass needs only the addresses, and
+    /// decoding a 4 GiB sheet's cells to throw the text away is most of what
+    /// that pass costs on P32L64, where each decode copies bytes out of a
+    /// store above 4 GiB.
+    pub fn for_each_addr(&self, f: &mut dyn FnMut(u32, u32)) {
+        for (&band_i, band) in &self.bands {
+            for lr in 0..CHUNK_ROWS as u16 {
+                for (&col_chunk, chunk) in &band.cols {
+                    let base = lr * CHUNK_COLS as u16;
+                    match chunk {
+                        Chunk::Small(v) => {
+                            let start = v.partition_point(|c| c.idx < base);
+                            for cell in &v[start..] {
+                                if cell.idx >= base + CHUNK_COLS as u16 {
+                                    break;
+                                }
+                                let (r, c) = join(band_i, col_chunk, cell.idx);
+                                f(r, c);
+                            }
+                        }
+                        Chunk::Dense { block, .. } => {
+                            for j in 0..CHUNK_COLS as u16 {
+                                let idx = base + j;
+                                if dense_tag(&self.tags, *block, idx) == TAG_EMPTY {
+                                    continue;
+                                }
+                                let (r, c) = join(band_i, col_chunk, idx);
+                                f(r, c);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Walk every stored cell in `(row, col)` order.
     pub fn for_each(&self, f: &mut dyn FnMut(u32, u32, &str)) {
         for (&band_i, band) in &self.bands {
@@ -584,16 +627,19 @@ impl MainStore {
     }
 
     /// Keep only cells that pass `f(row, col)`.
-    pub fn retain(&mut self, mut f: impl FnMut(u32, u32) -> bool) {
+    /// Returns the number of cells removed, so the caller knows whether the
+    /// width index still describes what is stored.
+    pub fn retain(&mut self, mut f: impl FnMut(u32, u32) -> bool) -> usize {
         let mut doomed: Vec<(u32, u32)> = Vec::new();
-        self.for_each(&mut |r, c, _| {
+        self.for_each_addr(&mut |r, c| {
             if !f(r, c) {
                 doomed.push((r, c));
             }
         });
-        for (r, c) in doomed {
+        for &(r, c) in &doomed {
             self.remove(r, c);
         }
+        doomed.len()
     }
 
     /// Take every cell out, leaving an empty store.

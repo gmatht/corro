@@ -258,6 +258,15 @@ pub trait GridImpl {
     fn text(&self, addr: &CellAddr) -> String;
     fn set_owned(&mut self, addr: &CellAddr, value: String);
     fn set(&mut self, addr: &CellAddr, value: String);
+    /// Store one non-empty main cell from a borrowed value. The import path
+    /// uses this so a field of the line costs no allocation. The default
+    /// owns the value the old way; the real grid overrides it.
+    fn set_main_cell(&mut self, r: u32, c: u32, value: &str) {
+        self.set(
+            &CellAddr::Main { row: r, col: c },
+            value.to_string(),
+        );
+    }
 
     // Layout / extent
     fn set_main_size(&mut self, main_rows: usize, main_cols: usize);
@@ -556,6 +565,12 @@ impl GridBox {
 
     pub fn set(&mut self, addr: &CellAddr, value: String) {
         self.inner.set(addr, value)
+    }
+
+    /// Store one non-empty main cell from a borrowed value. The import path
+    /// uses this so a field of the line costs no allocation.
+    pub fn set_main_cell(&mut self, r: u32, c: u32, value: &str) {
+        self.inner.set_main_cell(r, c, value)
     }
 
     pub fn set_main_size(&mut self, r: usize, c: usize) {
@@ -1249,6 +1264,32 @@ impl Grid {
 
     /// Rebuild the content-width index from the primary maps with current
     /// global-column identities. O(n); used where those identities shift.
+    /// Re-key the content-width buckets after only the main extent changed.
+    ///
+    /// A main cell's global column is `MARGIN_COLS + col`, so growing or
+    /// shrinking the main region leaves its bucket alone; only the right
+    /// margin and anything past the old width moves, by the difference. The
+    /// buckets are kept current by `set`, so nothing has to be decoded to
+    /// re-derive them: on a 4 GiB sheet the old rebuild read every cell's
+    /// text just to re-key a tail of the map.
+    fn shift_width_index(&mut self, old_main_cols: usize, new_main_cols: usize) {
+        if old_main_cols == new_main_cols {
+            return;
+        }
+        let pivot = MARGIN_COLS + old_main_cols;
+        let delta = new_main_cols as isize - old_main_cols as isize;
+        let mut out = BTreeMap::new();
+        for ((col, w), cnt) in std::mem::take(&mut self.col_content_widths) {
+            let key = if col >= pivot {
+                (col as isize + delta) as usize
+            } else {
+                col
+            };
+            *out.entry((key, w)).or_insert(0) += cnt;
+        }
+        self.col_content_widths = out;
+    }
+
     fn rebuild_width_index(&mut self) {
         self.col_content_widths.clear();
         let mc = self.extent_main_cols as usize;
@@ -1306,7 +1347,7 @@ impl Grid {
         // can hold (`capacity overflow`) at the end of the import.
         let mut rows = std::mem::take(&mut self.main_row_counts);
         let mut col_counts = std::mem::take(&mut self.main_col_counts);
-        self.main.for_each(&mut |r, c, _| {
+        self.main.for_each_addr(&mut |r, c| {
             rows.set(r);
             Self::occ_inc(&mut col_counts, c);
         });
@@ -1350,8 +1391,6 @@ impl Grid {
             base,
             base > 0x1_0000_0000
         );
-        #[cfg(p32l64)]
-        let line = format!("{} access={}", line, crate::grid::store::access_mode());
         line
     }
 
@@ -1558,8 +1597,8 @@ impl Grid {
         self.remap_main_col_layout_for_resize(old_main_cols, new_main_cols);
         self.remap_formats_for_resize(old_main_cols, new_main_cols);
         self.extent_main_cols = new_main_cols as u32;
-        // Right-margin globals shifted: rebuild content-width buckets.
-        self.rebuild_width_index();
+        // Right-margin globals shifted: re-key the content-width buckets.
+        self.shift_width_index(old_main_cols, new_main_cols);
         self.mark_spills_stale();
     }
 
@@ -1604,7 +1643,7 @@ impl Grid {
                 self.remap_main_col_layout_for_resize(old_main_cols, new_main_cols);
                 self.remap_formats_for_resize(old_main_cols, new_main_cols);
                 self.extent_main_cols = mc + 1;
-                self.rebuild_width_index();
+                self.shift_width_index(old_main_cols, new_main_cols);
                 grown = true;
             }
         } else if (hr..hr + self.extent_main_rows as usize).contains(&row) && (0..m).contains(&col)
@@ -1794,13 +1833,20 @@ impl Grid {
         self.remap_formats_for_resize(old_main_cols, new_main_cols);
         self.extent_main_rows = main_rows.max(1) as u32;
         self.extent_main_cols = new_main_cols as u32;
-        self.main
+        let dropped = self
+            .main
             .retain(|r, c| r < self.extent_main_rows && c < self.extent_main_cols);
         self.left.retain(|&(r, _), _| r < self.extent_main_rows);
         self.right.retain(|&(r, _), _| r < self.extent_main_rows);
         self.resize_header_footer_width();
         self.rebuild_occupancy();
-        self.rebuild_width_index();
+        // The buckets are current unless cells were dropped: a dropped cell's
+        // width is gone from the map, and re-deriving it needs the text.
+        if dropped == 0 {
+            self.shift_width_index(old_main_cols, new_main_cols);
+        } else {
+            self.rebuild_width_index();
+        }
         self.recount_formulas();
         self.mark_spills_stale();
 
@@ -2170,6 +2216,48 @@ impl Grid {
         self.spill_errors.get(addr).copied()
     }
 
+    /// Store one non-empty main cell from a borrowed value.
+    ///
+    /// The import path holds each field as a slice of the line it read, and
+    /// the store copies the bytes and drops them, so nothing has to be
+    /// allocated per field. `set` keeps taking an owned `String` for the
+    /// paths that really own one (headers, margins, spills, error text).
+    pub fn set_main_cell(&mut self, r: u32, c: u32, value: &str) {
+        debug_assert!(!value.is_empty());
+        let gc = MARGIN_COLS + c as usize;
+        self.extent_main_rows = self.extent_main_rows.max(r + 1);
+        // Growing the main width shifts right-margin globals, so the
+        // content-width buckets keyed by global must be re-keyed.
+        let old_cols = self.extent_main_cols as usize;
+        let grew_cols = c + 1 > self.extent_main_cols;
+        self.extent_main_cols = self.extent_main_cols.max(c + 1);
+        if grew_cols {
+            // Re-key before this cell's own bucket is added, so its new-global
+            // key is not shifted with the right margin.
+            self.shift_width_index(old_cols, self.extent_main_cols as usize);
+        }
+        let w = Self::display_width(value);
+        let new_is_formula = is_formula(value);
+        match self.main.insert(r, c, value) {
+            None => {
+                self.main_row_counts.set(r);
+                Self::occ_inc(&mut self.main_col_counts, c);
+                Self::width_inc(&mut self.col_content_widths, gc, w);
+                self.note_formula_replace(None, new_is_formula);
+            }
+            Some(old) => {
+                self.note_formula_replace(Some(&old), new_is_formula);
+                Self::width_replace(
+                    &mut self.col_content_widths,
+                    gc,
+                    Self::display_width(&old),
+                    w,
+                );
+            }
+        }
+        self.note_column_touched(gc);
+    }
+
     pub fn set(&mut self, addr: &CellAddr, value: String) {
         match addr {
             CellAddr::Header { row, col } => {
@@ -2277,34 +2365,7 @@ impl Grid {
                         let _ = self.shrink_to_content();
                     }
                 } else {
-                    self.extent_main_rows = self.extent_main_rows.max(r + 1);
-                    // Growing the main width shifts right-margin globals, so
-                    // content-width buckets keyed by global must be rebuilt.
-                    let grew_cols = c + 1 > self.extent_main_cols;
-                    self.extent_main_cols = self.extent_main_cols.max(c + 1);
-                    let w = Self::display_width(&value);
-                    let new_is_formula = is_formula(&value);
-                    match self.main.insert(r, c, &value) {
-                        None => {
-                            self.main_row_counts.set(r);
-                            Self::occ_inc(&mut self.main_col_counts, c);
-                            Self::width_inc(&mut self.col_content_widths, gc, w);
-                            self.note_formula_replace(None, new_is_formula);
-                        }
-                        Some(old) => {
-                            self.note_formula_replace(Some(&old), new_is_formula);
-                            Self::width_replace(
-                                &mut self.col_content_widths,
-                                gc,
-                                Self::display_width(&old),
-                                w,
-                            );
-                        }
-                    }
-                    if grew_cols {
-                        self.rebuild_width_index();
-                    }
-                    self.note_column_touched(gc);
+                    self.set_main_cell(r, c, &value);
                 }
             }
             CellAddr::Left { col, row } => {
@@ -2686,6 +2747,10 @@ impl GridImpl for Grid {
 
     fn set(&mut self, addr: &CellAddr, value: String) {
         self.set(addr, value)
+    }
+
+    fn set_main_cell(&mut self, r: u32, c: u32, value: &str) {
+        self.set_main_cell(r, c, value)
     }
 
     fn ensure_extent_for_cursor(&mut self, row: usize, col: usize) -> bool {
