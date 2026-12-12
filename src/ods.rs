@@ -328,7 +328,6 @@ pub fn export_ods_bytes_with_options(
     options: &DelimitedExportOptions,
 ) -> Result<Vec<u8>, OdsError> {
     let (col_start, col_end, data_rows) = export::delimited_table_col_span_and_rows(grid, options);
-    let content_xml = ods_content_xml_tsv_shaped(grid, options, col_start, col_end, &data_rows);
     let header_ods_rows = if options.include_header_row { 1 } else { 0 };
     let row_key_cols = if options.include_row_label_column { 1 } else { 0 };
     let sidecar = corro_ods_layout_tsv_parity(
@@ -348,7 +347,7 @@ pub fn export_ods_bytes_with_options(
     zip.write_all(b"application/vnd.oasis.opendocument.spreadsheet")?;
 
     zip.start_file("content.xml", FileOptions::default())?;
-    zip.write_all(content_xml.as_bytes())?;
+    ods_write_content_xml_tsv_shaped(&mut zip, grid, options, col_start, col_end, &data_rows)?;
 
     zip.start_file(CORRO_ODS_LAYOUT_PATH, FileOptions::default())?;
     zip.write_all(sidecar.as_bytes())?;
@@ -372,7 +371,6 @@ pub fn export_ods_bytes_workbook_with_options(
     if workbook.sheets.len() == 1 {
         return export_ods_bytes_with_options(&workbook.sheets[0].state.grid, options);
     }
-    let (content_xml, sidecar) = ods_workbook_content_xml_tsv_shaped(workbook, options);
     let cursor = std::io::Cursor::new(Vec::new());
     let mut zip = zip::ZipWriter::new(cursor);
     let opt = FileOptions::default().compression_method(zip::CompressionMethod::Stored);
@@ -381,7 +379,7 @@ pub fn export_ods_bytes_workbook_with_options(
     zip.write_all(b"application/vnd.oasis.opendocument.spreadsheet")?;
 
     zip.start_file("content.xml", FileOptions::default())?;
-    zip.write_all(content_xml.as_bytes())?;
+    let sidecar = ods_write_workbook_content_xml_tsv_shaped(&mut zip, workbook, options)?;
 
     zip.start_file(CORRO_ODS_LAYOUT_PATH, FileOptions::default())?;
     zip.write_all(sidecar.as_bytes())?;
@@ -620,134 +618,239 @@ impl OdsStyleRegistry {
     }
 }
 
-/// One `table:table` and its `table:column` definitions, rows/cells. `table_name` sets `table:name`
-/// (sheet tab in Calc); `None` keeps the legacy single-table export (no `table:name` attribute).
-fn ods_table_fragment_tsv_shaped(
-    grid: &Grid,
-    options: &DelimitedExportOptions,
+/// Row and column settings for one exported table. Built once per table, so
+/// the style scan and the write pass see the same cells and the same flags.
+struct OdsTableShape<'a> {
+    grid: &'a Grid,
+    options: &'a DelimitedExportOptions,
     col_start: usize,
     col_end: usize,
-    data_rows: &[usize],
-    column_style_naming: OdsColumnStyleNaming,
-    table_name: Option<&str>,
-) -> (String, String) {
-    let export_content = options.content;
-    // Reuse the span and row list the caller already built: rebuilding them
-    // here held a second copy of every exported row.
-    let generic_tsv_rebase = if export_content == ExportContent::Generic {
-        Some(export::delimited_layout_generic_rebase(
-            col_start,
-            col_end,
-            options.include_header_row,
-            options.include_row_label_column,
-            data_rows,
-        ))
-    } else {
-        None
-    };
-    let tc = (col_end - col_start + usize::from(options.include_row_label_column)).max(1);
-    let mut s = String::new();
-    let mut styles = OdsStyleRegistry::default();
-    let last_display_main_row = data_rows
-        .iter()
-        .copied()
-        .filter(|r| *r >= HEADER_ROWS && *r < HEADER_ROWS + grid.main_rows())
-        .max();
-    let export_main_has_left = (0..tc).any(|c| {
-        let gc = col_start + c.saturating_sub(if options.include_row_label_column { 1 } else { 0 });
-        gc == MARGIN_COLS
-    });
-    let export_has_right_margin = (0..tc).any(|c| {
-        let gc = col_start + c.saturating_sub(if options.include_row_label_column { 1 } else { 0 });
-        gc == MARGIN_COLS + grid.main_cols()
-    });
-    match table_name {
-        None => s.push_str("<table:table>"),
-        Some(n) => {
-            let a = ods_xml_attr_escape(n);
-            s.push_str(&format!(r#"<table:table table:name="{a}">"#));
-        }
-    }
+    data_rows: &'a [usize],
+    tc: usize,
+    generic_tsv_rebase: Option<(i32, i32)>,
+    last_display_main_row: Option<usize>,
+    export_main_has_left: bool,
+    export_has_right_margin: bool,
+    /// Memo for `row_total_block_start`: (row + 1, value), (0, 0) when empty.
+    /// That function walks every row above the one it is given, and `flags`
+    /// asks for every cell, so without this a sheet with left-margin blocks
+    /// costs O(rows^2).
+    block_start_memo: std::cell::Cell<(u32, u32)>,
+}
 
-    for c in 0..tc {
-        let st = column_style_naming.style_name(c);
-        s.push_str(&format!(
-            r#"<table:table-column table:style-name="{st}"/>"#
-        ));
-    }
-
-    let rk: usize = if options.include_row_label_column { 1 } else { 0 };
-    if tc == 1 && col_end == col_start && rk == 0 {
-        // No fields: the old one-column matrix put one empty cell in each row.
-        let table_rows = data_rows.len() + usize::from(options.include_header_row);
-        for _ in 0..table_rows {
-            s.push_str("<table:table-row><table:table-cell/></table:table-row>");
-        }
-    } else {
-        let mut open: Option<usize> = None;
-        export::for_each_delimited_matrix_cell(
+impl<'a> OdsTableShape<'a> {
+    fn new(
+        grid: &'a Grid,
+        options: &'a DelimitedExportOptions,
+        col_start: usize,
+        col_end: usize,
+        data_rows: &'a [usize],
+    ) -> Self {
+        let tc = (col_end - col_start + usize::from(options.include_row_label_column)).max(1);
+        // Reuse the span and row list the caller already built: rebuilding
+        // them here held a second copy of every exported row.
+        let generic_tsv_rebase = if options.content == ExportContent::Generic {
+            Some(export::delimited_layout_generic_rebase(
+                col_start,
+                col_end,
+                options.include_header_row,
+                options.include_row_label_column,
+                data_rows,
+            ))
+        } else {
+            None
+        };
+        let last_display_main_row = data_rows
+            .iter()
+            .copied()
+            .filter(|r| *r >= HEADER_ROWS && *r < HEADER_ROWS + grid.main_rows())
+            .max();
+        let global_of = |c: usize| {
+            col_start + c.saturating_sub(usize::from(options.include_row_label_column))
+        };
+        let export_main_has_left = (0..tc).any(|c| global_of(c) == MARGIN_COLS);
+        let export_has_right_margin =
+            (0..tc).any(|c| global_of(c) == MARGIN_COLS + grid.main_cols());
+        Self {
             grid,
             options,
             col_start,
             col_end,
             data_rows,
-            &mut |cell| {
-                if open != Some(cell.row) {
-                    if open.is_some() {
-                        s.push_str("</table:table-row>");
-                    }
-                    s.push_str("<table:table-row>");
-                    open = Some(cell.row);
-                }
-                if options.include_header_row && cell.row == 0 {
-                    s.push_str(&ods_cell_from_export_matrix_string(
-                        cell.text.unwrap_or(""),
-                        export_content,
-                    ));
-                } else if rk == 1 && cell.col == 0 {
-                    s.push_str(&ods_cell_from_export_matrix_string(
-                        cell.text.unwrap_or(""),
-                        export_content,
-                    ));
-                } else {
-                    let logical = cell.logical_row;
-                    let global = cell.global_col.unwrap_or(col_start);
-                    let flags = ods_tui_flags(
-                        grid,
-                        logical,
-                        global,
-                        last_display_main_row,
-                        export_main_has_left,
-                        export_has_right_margin,
-                    );
-                    s.push_str(&ods_cell_xml(
-                        grid,
-                        logical,
-                        global,
-                        export_content,
-                        generic_tsv_rebase,
-                        &mut styles,
-                        flags,
-                    ));
-                }
-            },
-        );
-        if open.is_some() {
-            s.push_str("</table:table-row>");
+            tc,
+            generic_tsv_rebase,
+            last_display_main_row,
+            export_main_has_left,
+            export_has_right_margin,
+            block_start_memo: std::cell::Cell::new((0, 0)),
         }
     }
-    s.push_str("</table:table>");
-    (s, styles.xml())
+
+    /// No fields: the old one-column matrix wrote one empty cell per row.
+    fn one_empty_cell_per_row(&self) -> bool {
+        self.tc == 1 && self.col_end == self.col_start && !self.options.include_row_label_column
+    }
+
+    /// True for a cell that `ods_cell_xml` renders (not a header or row label).
+    fn is_data_cell(&self, cell: &export::DelimitedMatrixCell<'_>) -> bool {
+        !(self.options.include_header_row && cell.row == 0)
+            && !(self.options.include_row_label_column && cell.col == 0)
+    }
+
+    fn flags(&self, logical_row: usize, global_col: usize) -> OdsTuiFlags {
+        ods_tui_flags(
+            self.grid,
+            logical_row,
+            global_col,
+            self.last_display_main_row,
+            self.export_main_has_left,
+            self.export_has_right_margin,
+            &|mri| self.block_start(mri),
+        )
+    }
+
+    /// `row_total_block_start` for `main_row`, computed once per row. Cells
+    /// arrive row by row, so one entry covers every cell of the row.
+    fn block_start(&self, main_row: u32) -> u32 {
+        let (key, value) = self.block_start_memo.get();
+        if key == main_row + 1 {
+            return value;
+        }
+        let v = row_total_block_start(self.grid, main_row);
+        self.block_start_memo.set((main_row + 1, v));
+        v
+    }
+
+    fn for_each_cell(&self, f: &mut dyn FnMut(export::DelimitedMatrixCell<'_>)) {
+        if self.one_empty_cell_per_row() {
+            return;
+        }
+        export::for_each_delimited_matrix_cell(
+            self.grid,
+            self.options,
+            self.col_start,
+            self.col_end,
+            self.data_rows,
+            f,
+        );
+    }
 }
 
-fn ods_workbook_content_xml_tsv_shaped(
+/// Register the cell styles a table will use. ODF puts the automatic styles
+/// before the body, so this walk runs first. It builds no XML and formats no
+/// attribute: it only names each cell's style key, in the order the write pass
+/// will ask, so both passes agree on `ce1`, `ce2`, ...
+fn ods_scan_table_styles(shape: &OdsTableShape<'_>, styles: &mut OdsStyleRegistry) {
+    let grid = shape.grid;
+    shape.for_each_cell(&mut |cell| {
+        if !shape.is_data_cell(&cell) {
+            return;
+        }
+        let logical = cell.logical_row;
+        let global = cell.global_col.unwrap_or(shape.col_start);
+        let flags = shape.flags(logical, global);
+        let addr = ods_cell_addr(grid, logical, global);
+        let display =
+            export::export_cell_text(grid, logical, global, ExportContent::Values, None, true);
+        let _ = styles.cell_style_name(ods_cell_style_key(grid, &addr, &display, flags));
+    });
+}
+
+/// Write one `table:table` and its `table:column` definitions straight to
+/// `out`. Cells leave in buffered pieces, so no whole table is held.
+fn ods_write_table_fragment(
+    out: &mut dyn Write,
+    shape: &OdsTableShape<'_>,
+    column_style_naming: OdsColumnStyleNaming,
+    table_name: Option<&str>,
+    styles: &mut OdsStyleRegistry,
+) -> std::io::Result<()> {
+    let grid = shape.grid;
+    let options = shape.options;
+    let export_content = options.content;
+    match table_name {
+        None => out.write_all(b"<table:table>")?,
+        Some(n) => {
+            let a = ods_xml_attr_escape(n);
+            write!(out, r#"<table:table table:name="{a}">"#)?;
+        }
+    }
+    for c in 0..shape.tc {
+        let st = column_style_naming.style_name(c);
+        write!(out, r#"<table:table-column table:style-name="{st}"/>"#)?;
+    }
+
+    if shape.one_empty_cell_per_row() {
+        // No fields: the old one-column matrix put one empty cell in each row.
+        let table_rows = shape.data_rows.len() + usize::from(options.include_header_row);
+        for _ in 0..table_rows {
+            out.write_all(b"<table:table-row><table:table-cell/></table:table-row>")?;
+        }
+    } else {
+        let mut open: Option<usize> = None;
+        let mut buf = String::new();
+        let mut err: Option<std::io::Error> = None;
+        shape.for_each_cell(&mut |cell| {
+            if err.is_some() {
+                return;
+            }
+            if open != Some(cell.row) {
+                if open.is_some() {
+                    buf.push_str("</table:table-row>");
+                }
+                buf.push_str("<table:table-row>");
+                open = Some(cell.row);
+            }
+            if !shape.is_data_cell(&cell) {
+                // A synthetic header cell or a row-key cell: text, no style.
+                buf.push_str(&ods_cell_from_export_matrix_string(
+                    cell.text.unwrap_or(""),
+                    export_content,
+                ));
+            } else {
+                let logical = cell.logical_row;
+                let global = cell.global_col.unwrap_or(shape.col_start);
+                let flags = shape.flags(logical, global);
+                buf.push_str(&ods_cell_xml(
+                    grid,
+                    logical,
+                    global,
+                    export_content,
+                    shape.generic_tsv_rebase,
+                    styles,
+                    flags,
+                ));
+            }
+            if buf.len() >= 64 * 1024 {
+                if let Err(e) = out.write_all(buf.as_bytes()) {
+                    err = Some(e);
+                    return;
+                }
+                buf.clear();
+            }
+        });
+        if open.is_some() {
+            buf.push_str("</table:table-row>");
+        }
+        if let Some(e) = err {
+            return Err(e);
+        }
+        out.write_all(buf.as_bytes())?;
+    }
+    out.write_all(b"</table:table>")
+}
+
+/// Multi-sheet `content.xml` written straight to `out`. Returns the v2
+/// sidecar text.
+fn ods_write_workbook_content_xml_tsv_shaped(
+    out: &mut dyn Write,
     workbook: &WorkbookState,
     options: &DelimitedExportOptions,
-) -> (String, String) {
+) -> Result<String, OdsError> {
     let mut column_styles = String::new();
     let mut cell_styles = String::new();
-    let mut tables = String::new();
     let mut blocks: Vec<String> = Vec::new();
+    let mut registries: Vec<OdsStyleRegistry> = Vec::with_capacity(workbook.sheets.len());
 
     for (si, sheet) in workbook.sheets.iter().enumerate() {
         let g = &sheet.state.grid;
@@ -763,15 +866,27 @@ fn ods_workbook_content_xml_tsv_shaped(
             g.main_cols(),
         ));
 
-        let tc = (col_end - col_start + row_key_cols).max(1);
-        let naming = OdsColumnStyleNaming::Sheet(si);
+        let shape = OdsTableShape::new(g, options, col_start, col_end, &data_rows);
         column_styles.push_str(&ods_column_styles_tsv(
             g,
-            tc,
+            shape.tc,
             col_start,
             options.include_row_label_column,
-            naming,
+            OdsColumnStyleNaming::Sheet(si),
         ));
+        let mut styles = OdsStyleRegistry::default();
+        ods_scan_table_styles(&shape, &mut styles);
+        cell_styles.push_str(&styles.xml());
+        registries.push(styles);
+    }
+
+    out.write_all(ODS_CONTENT_XML_PREFIX.as_bytes())?;
+    out.write_all(column_styles.as_bytes())?;
+    out.write_all(cell_styles.as_bytes())?;
+    out.write_all(b"</office:automatic-styles><office:body><office:spreadsheet>")?;
+    for (si, (sheet, styles)) in workbook.sheets.iter().zip(registries.iter_mut()).enumerate() {
+        let g = &sheet.state.grid;
+        let (col_start, col_end, data_rows) = export::delimited_table_col_span_and_rows(g, options);
         let title = {
             let t = sheet.title.trim();
             if t.is_empty() {
@@ -780,56 +895,51 @@ fn ods_workbook_content_xml_tsv_shaped(
                 t.to_string()
             }
         };
-        let (table, styles) = ods_table_fragment_tsv_shaped(
-            g,
-            options,
-            col_start,
-            col_end,
-            &data_rows,
-            naming,
+        let shape = OdsTableShape::new(g, options, col_start, col_end, &data_rows);
+        ods_write_table_fragment(
+            out,
+            &shape,
+            OdsColumnStyleNaming::Sheet(si),
             Some(&title),
-        );
-        tables.push_str(&table);
-        cell_styles.push_str(&styles);
+            styles,
+        )?;
     }
-
-    let content = format!(
-        "{ODS_CONTENT_XML_PREFIX}{column_styles}{cell_styles}</office:automatic-styles><office:body><office:spreadsheet>{tables}</office:spreadsheet></office:body></office:document-content>"
-    );
-    (content, corro_ods_layout_v2(&blocks))
+    out.write_all(b"</office:spreadsheet></office:body></office:document-content>")?;
+    Ok(corro_ods_layout_v2(&blocks))
 }
 
-/// TSV/CSV default layout: one ODF table row per exported row, same column count as
-/// [export::for_each_delimited_matrix_cell] (synthetic header + row key + grid
-/// columns). Cells stream: no matrix is built.
-fn ods_content_xml_tsv_shaped(
+/// TSV/CSV default layout written straight to `out`: one ODF table row per
+/// exported row, same column count as [export::for_each_delimited_matrix_cell]
+/// (synthetic header + row key + grid columns). Cells stream: no matrix and no
+/// whole document string is built.
+fn ods_write_content_xml_tsv_shaped(
+    out: &mut dyn Write,
     grid: &Grid,
     options: &DelimitedExportOptions,
     col_start: usize,
     col_end: usize,
     data_rows: &[usize],
-) -> String {
-    let tc = (col_end - col_start + usize::from(options.include_row_label_column)).max(1);
+) -> Result<(), OdsError> {
+    let shape = OdsTableShape::new(grid, options, col_start, col_end, data_rows);
     let column_styles = ods_column_styles_tsv(
         grid,
-        tc,
+        shape.tc,
         col_start,
         options.include_row_label_column,
         OdsColumnStyleNaming::Legacy,
     );
-    let (table, cell_styles) = ods_table_fragment_tsv_shaped(
-        grid,
-        options,
-        col_start,
-        col_end,
-        data_rows,
-        OdsColumnStyleNaming::Legacy,
-        None,
-    );
-    format!(
-        "{ODS_CONTENT_XML_PREFIX}{column_styles}{cell_styles}</office:automatic-styles><office:body><office:spreadsheet>{table}</office:spreadsheet></office:body></office:document-content>"
-    )
+    let mut styles = OdsStyleRegistry::default();
+    ods_scan_table_styles(&shape, &mut styles);
+
+    out.write_all(ODS_CONTENT_XML_PREFIX.as_bytes())?;
+    out.write_all(column_styles.as_bytes())?;
+    out.write_all(styles.xml().as_bytes())?;
+    out.write_all(b"</office:automatic-styles><office:body><office:spreadsheet>")?;
+    ods_write_table_fragment(out, &shape, OdsColumnStyleNaming::Legacy, None, &mut styles)?;
+    out.write_all(b"</office:spreadsheet></office:body></office:document-content>")?;
+    Ok(())
 }
+
 
 fn ods_cell_from_export_matrix_string(s: &str, export_content: ExportContent) -> String {
     if s.trim().is_empty() {
@@ -1007,23 +1117,20 @@ fn ods_cell_xml_values_only(
     )
 }
 
-fn ods_cell_style_attr(
-    styles: &mut OdsStyleRegistry,
+fn ods_cell_style_key(
     grid: &Grid,
     addr: &CellAddr,
     display: &str,
     flags: OdsTuiFlags,
-) -> Option<String> {
+) -> OdsCellStyleKey {
     let fmt = grid.format_for_addr(addr);
     let number = match fmt.number {
-        Some(NumberFormat::DecimalGeneric) => None,
         Some(NumberFormat::Fixed { decimals }) => Some(OdsNumberStyleKey::Fixed { decimals }),
         Some(NumberFormat::Currency { decimals }) => Some(OdsNumberStyleKey::Currency { decimals }),
-        Some(NumberFormat::Rational) => None,
-        None => None,
+        _ => None,
     };
     let align = effective_ods_align(fmt, display).or_else(|| ods_default_align_for_addr(addr));
-    let key = OdsCellStyleKey {
+    OdsCellStyleKey {
         number,
         align,
         agg_cyan: flags.agg_cyan,
@@ -1031,7 +1138,17 @@ fn ods_cell_style_attr(
         underlined_boundary_row: flags.underlined_boundary_row,
         left_vertical_divider: flags.left_vertical_divider,
         right_vertical_divider: flags.right_vertical_divider,
-    };
+    }
+}
+
+fn ods_cell_style_attr(
+    styles: &mut OdsStyleRegistry,
+    grid: &Grid,
+    addr: &CellAddr,
+    display: &str,
+    flags: OdsTuiFlags,
+) -> Option<String> {
+    let key = ods_cell_style_key(grid, addr, display, flags);
     styles
         .cell_style_name(key)
         .map(|name| format!(r#" table:style-name="{name}""#))
@@ -1208,6 +1325,7 @@ fn ods_tui_flags(
     last_display_main_row: Option<usize>,
     export_main_has_left: bool,
     export_has_right_margin: bool,
+    block_start: &dyn Fn(u32) -> u32,
 ) -> OdsTuiFlags {
     let hr = HEADER_ROWS;
     let mr = grid.main_rows();
@@ -1226,7 +1344,6 @@ fn ods_tui_flags(
         None
     };
     let left_margin_agg = main_row_idx.and_then(|mri| left_margin_agg_func(grid, mri));
-    let left_margin_block_start = main_row_idx.map(|mri| row_total_block_start(grid, mri));
     let right_col_agg = right_col_agg_func(grid, global_col);
     let mut is_agg_cell = false;
     if let Some(func) = footer_agg {
@@ -1235,9 +1352,10 @@ fn ods_tui_flags(
         } else if global_col >= lm && global_col < lm + mc {
             is_agg_cell = true;
         }
-    } else if let (Some(func), Some(block_start), Some(main_row)) =
-        (left_margin_agg, left_margin_block_start, main_row_idx)
-    {
+    } else if let (Some(func), Some(main_row)) = (left_margin_agg, main_row_idx) {
+        // Only a row that carries a left-margin aggregate needs the block
+        // start, so a plain sheet never pays for the row walk.
+        let block_start = block_start(main_row);
         if global_col >= lm && global_col < lm + mc {
             is_agg_cell = true;
             if right_col_agg.is_some() {
