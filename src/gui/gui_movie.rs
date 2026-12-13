@@ -681,6 +681,66 @@ mod tests {
         );
     }
 
+    /// The same agreement at the size the *window* gives the canvas.
+    ///
+    /// `paint_sheet` above is exercised at 600x400; the live drawing area is
+    /// 1180x680 (measured from the running app), so the row count and the
+    /// bands a click can land in differ. This checks the invariant at that
+    /// geometry, with the click fed the canvas-relative coordinates GDK
+    /// actually delivers.
+    #[test]
+    fn a_click_selects_the_painted_cell_at_the_live_canvas_size() {
+        let app = crate::gui::App::new_with_paths(Vec::new());
+        let (w, h) = (1180, 680);
+        let mut dc = RasterDrawContext::new(w, h);
+        paint_sheet(&mut dc, &app, w, h);
+        let ppm = dc.into_ppm();
+        let body = &ppm[ppm.len() - (w as usize) * (h as usize) * 3..];
+
+        let header_h = crate::gui::gui_backend::header_h();
+        let row_h = crate::gui::gui_backend::row_h();
+        let cursor_fill = crate::gui::gui_backend::chrome::palette().cell_cursor();
+
+        // The painted cursor band's top, measured from the raster.
+        let mut top = None;
+        'rows: for y in 0..h as usize {
+            for x in 0..w as usize {
+                let i = (y * w as usize + x) * 3;
+                let px = [body[i] as f64 / 255.0, body[i + 1] as f64 / 255.0, body[i + 2] as f64 / 255.0];
+                if (px[0] - cursor_fill.0).abs() < 0.02
+                    && (px[1] - cursor_fill.1).abs() < 0.02
+                    && (px[2] - cursor_fill.2).abs() < 0.02
+                {
+                    top = Some(y);
+                    break 'rows;
+                }
+            }
+        }
+        let top = top.expect("the cursor cell is painted") as f64;
+        // A click in the middle of that band, in canvas coordinates.
+        let y = top + row_h / 2.0;
+        let band = ((y - header_h) / row_h) as usize;
+
+        // The display row the click resolves to must be the row painted in
+        // that band: band 0 is the header strip, band 1 is the first main row.
+        let rows = {
+            let sheet = &app.core.workbook.active_sheet();
+            let cursor = app.core.cursor;
+            crate::ui_core::visible_row_indices(sheet, cursor, rows_for_height(h), 0).0
+        };
+        let row = rows.get(band).copied().expect("the band is in the viewport");
+        assert_eq!(
+            band, 1,
+            "the cursor cell (A1) is painted at y={top}, which is band {band}; \
+             a click there must be in band 1 (the first main row), not {band}",
+        );
+        assert_eq!(
+            row,
+            crate::grid::HEADER_ROWS,
+            "band {band} must be A1's row",
+        );
+    }
+
     /// A click at a band's y must select the row that band *paints*.
     ///
     /// The two must agree or the sheet is unusable: `render_grid_body` puts
