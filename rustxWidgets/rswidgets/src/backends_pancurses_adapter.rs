@@ -464,7 +464,8 @@ mod pancurses_adapter {
         /// discover it.
         pub fn popup_at(&self, _label: &str, _anchor: &Canvas, _x: f64, _y: f64) -> bool {
             false
-        }        pub fn activate_submenu_item_by_mnemonic(&self, _keyval: u32) -> bool { false }
+        }
+        pub fn activate_submenu_item_by_mnemonic(&self, _keyval: u32) -> bool { false }
         pub fn insert_action_group(&self, _name: &str, _group_ptr: *mut c_void) {}
         pub fn handle_mnemonic_key(&self, _keyval: u32) -> bool { false }
         pub fn handle_menu_key(&self, _keyval: u32, _mod: u32) -> bool { false }

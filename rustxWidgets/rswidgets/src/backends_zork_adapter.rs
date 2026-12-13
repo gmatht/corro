@@ -823,6 +823,15 @@ impl MenuBar {
     pub fn popup_submenu_by_mnemonic_at(&self, _keyval: u32, _screen_x: i32, _screen_y: i32) -> bool {
         false
     }
+    /// `common::MenuBar::popup_at` forwards here for every backend that has a
+    /// context menu. Zork has no popups -- the sheet-tab menu that reaches it
+    /// (`gui_backend.rs`) has nothing to stand in for -- and without the method
+    /// the `zork` feature does not compile (E0599 at `common.rs`), so the
+    /// feature could not answer whether the pipeline runs against the model.
+    /// The same "refused" answer pancurses gives.
+    pub fn popup_at(&self, _label: &str, _anchor: &Canvas, _x: f64, _y: f64) -> bool {
+        false
+    }
     pub fn activate_submenu_item_by_mnemonic(&self, _keyval: u32) -> bool {
         false
     }
