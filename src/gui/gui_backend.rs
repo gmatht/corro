@@ -848,6 +848,16 @@ pub(crate) struct GuiState {
     /// `None` means "no anchor yet": the viewport is derived from the cursor
     /// alone, which is the original behaviour.
     viewport_anchor: Cell<Option<(usize, usize)>>,
+    /// The display rows/columns of the last paint, published by `render_grid`
+    /// (`rswidgets::gridview`'s own pointer test does the same in its paint).
+    ///
+    /// It is exactly what that frame drew, so it is the layout a click was
+    /// made against: a pointer test that walks the picture cannot disagree
+    /// with the metrics the picture was laid out with. Nothing in the app
+    /// *consumes* it -- the click handler recomputes from the same state --
+    /// so it exists for the pointer tests, which read it back instead of
+    /// re-deriving the viewport behind the renderer's back.
+    displayed: RefCell<Option<(Vec<usize>, Vec<usize>)>>,
     // NOTE: there is deliberately no press/release dedup state here. GTK4
     // emits BOTH `key-pressed` and `key-released` per physical key, but the
     // adapter consumes the release signal itself
@@ -1657,6 +1667,9 @@ fn render_grid(dc: &mut dyn DrawContext, state: &GuiState, w: i32, h: i32) {
     let cursor_col = state.last_col.get();
     let display_rows: Vec<usize> = displayed_rows(state);
     let col_ixs: Vec<usize> = displayed_cols(state);
+    // Publish this frame's layout for the pointer test. It is what the frame
+    // drew, so a click measured against it is measured against the picture.
+    *state.displayed.borrow_mut() = Some((display_rows.clone(), col_ixs.clone()));
     // Read the pins through the shared state before taking the long `app_ref`
     // borrow below, since `pinned_sets` needs `app_mut` (LIFO rule).
     let (pin_rows, pin_cols) = pinned_sets(state);
@@ -6140,6 +6153,70 @@ unsafe fn probe95(hwnd: *mut std::os::raw::c_void, tag: [u8; 5]) {
     mark95(&msg[..p]);
 }
 
+/// Paint one frame of the sheet: the canvas's entire draw callback.
+///
+/// Split out of the `run_gui` setup closure so a test can run *the* frame --
+/// viewport sizing, grid, dropdown, chrome -- without a window. `w`/`h` are
+/// the surface being painted.
+fn paint_canvas(dc: &mut dyn DrawContext, shared_draw: &Rc<GuiState>, w: i32, h: i32) {
+        eprintln!("DRAW_CALLBACK called: w={} h={}", w, h);
+        // TEMPORARY ReactOS diagnosis: prove the grid renderer actually runs
+        // (and how many times) instead of inferring it from a blank window.
+        #[cfg(all(target_family = "rust9x", target_env = "msvc"))]
+        unsafe {
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static DRAWS: AtomicU32 = AtomicU32::new(0);
+            if DRAWS.fetch_add(1, Ordering::Relaxed) < 16 {
+                mark95(b"draw\n");
+            }
+        }
+        let _ = std::fs::write("/tmp/dim.txt", format!("{} {}\n", w, h));
+        // Size the viewport from the live canvas every frame (cheap: a few
+        // visible_col_indices passes) so the sheet always fills the canvas
+        // after menus/chrome, at any window size. Hardcoded counts leave a
+        // huge blank area whenever the canvas outgrows them.
+        //
+        // One pass, sized from `w`/`h` -- the surface this frame is about to
+        // paint -- rather than from `canvas_size`, which is the size the last
+        // key or click measured. A desktop only resizes on a user gesture,
+        // which is followed by one of those measurements; a browser also
+        // resizes the canvas on its own (a scrollbar appearing, an orientation
+        // change, DevTools docking), and a frame sized from the stale number
+        // painted a grid that stopped short of the new surface.
+        {
+            let app = shared_draw.app_ref();
+            shared_draw.data_cols.set(cols_to_fill_px(
+                app,
+                app.core.cursor,
+                (w as f64 - row_label_w()).max(0.0) as i32,
+            ));
+            shared_draw.data_rows.set(rows_to_fill_px(h));
+            // Keep the scrollbar thumb on the viewport (ranges track grid
+            // growth here too).
+            sync_scrollbars(&shared_draw);
+        }
+        shared_draw.canvas_size.set((w, h));
+        render_grid(dc, &shared_draw, w, h);
+        // The in-grid aggregate dropdown paints last so it sits above the
+        // cells (and above the header/margin chrome).
+        render_agg_dropdown(dc, &shared_draw, w, h);
+        // The synthetic movie pointer goes last of all: it has to be visible
+        // over the grid, the chrome and any open dropdown.
+        dc.clip(0.0, 0.0, w as f64, h as f64);
+        paint_movie_pointer(dc, &shared_draw);
+        // Revision-browse badge (File▸Replay): drawn after the grid so it is
+        // never occluded, but before the test marker below.
+        paint_revision_badge(dc, &shared_draw, w as f64);
+        // Test marker: 8x8 square of 0xFEEDBE at top-left, drawn AFTER render_grid
+        // so it appears on top of the grid background and is visible in screenshots.
+        dc.fill_rect(0.0, 0.0, 8.0, 8.0, 254.0/255.0, 237.0/255.0, 190.0/255.0, 1.0);
+        // A repaint asked for during this paint (the grid's own chrome
+        // refresh, a status-line change) belongs to the next frame: the
+        // adapter schedules it here, once per frame.
+        #[cfg(target_arch = "wasm32")]
+        rswidgets::backends_wasm_adapter::flush_pending_frame();
+}
+
 pub fn run_gui(corro_app: &mut super::App) -> Result<(), Box<dyn std::error::Error>> {
     run_gui_with_movie(corro_app, None)
 }
@@ -6377,6 +6454,7 @@ pub fn run_gui_with_movie(
         syncing_scroll: Cell::new(false),
         sb_push: Cell::new((-1.0, -1.0, -1.0, -1.0, -1.0, -1.0)),
         viewport_anchor: Cell::new(None),
+        displayed: RefCell::new(None),
     });
 
     // A fresh load still opens with a clickable trailing blank data row/col.
@@ -6919,63 +6997,10 @@ pub fn run_gui_with_movie(
     let shared_draw = shared.clone();
     eprintln!("PHASE: before_set_draw_callback");
     let _ = std::fs::write("/tmp/gui_setup_phase1.txt", "before_set_draw_callback\n");
+    // The paint itself lives in `paint_canvas` so the pointer tests can run
+    // the same frame without a host event loop.
     canvas.set_draw_callback(Box::new(move |dc: &mut dyn DrawContext, w: i32, h: i32| {
-        eprintln!("DRAW_CALLBACK called: w={} h={}", w, h);
-        // TEMPORARY ReactOS diagnosis: prove the grid renderer actually runs
-        // (and how many times) instead of inferring it from a blank window.
-        #[cfg(all(target_family = "rust9x", target_env = "msvc"))]
-        unsafe {
-            use std::sync::atomic::{AtomicU32, Ordering};
-            static DRAWS: AtomicU32 = AtomicU32::new(0);
-            if DRAWS.fetch_add(1, Ordering::Relaxed) < 16 {
-                mark95(b"draw\n");
-            }
-        }
-        let _ = std::fs::write("/tmp/dim.txt", format!("{} {}\n", w, h));
-        // Size the viewport from the live canvas every frame (cheap: a few
-        // visible_col_indices passes) so the sheet always fills the canvas
-        // after menus/chrome, at any window size. Hardcoded counts leave a
-        // huge blank area whenever the canvas outgrows them.
-        //
-        // One pass, sized from `w`/`h` -- the surface this frame is about to
-        // paint -- rather than from `canvas_size`, which is the size the last
-        // key or click measured. A desktop only resizes on a user gesture,
-        // which is followed by one of those measurements; a browser also
-        // resizes the canvas on its own (a scrollbar appearing, an orientation
-        // change, DevTools docking), and a frame sized from the stale number
-        // painted a grid that stopped short of the new surface.
-        {
-            let app = shared_draw.app_ref();
-            shared_draw.data_cols.set(cols_to_fill_px(
-                app,
-                app.core.cursor,
-                (w as f64 - row_label_w()).max(0.0) as i32,
-            ));
-            shared_draw.data_rows.set(rows_to_fill_px(h));
-            // Keep the scrollbar thumb on the viewport (ranges track grid
-            // growth here too).
-            sync_scrollbars(&shared_draw);
-        }
-        shared_draw.canvas_size.set((w, h));
-        render_grid(dc, &shared_draw, w, h);
-        // The in-grid aggregate dropdown paints last so it sits above the
-        // cells (and above the header/margin chrome).
-        render_agg_dropdown(dc, &shared_draw, w, h);
-        // The synthetic movie pointer goes last of all: it has to be visible
-        // over the grid, the chrome and any open dropdown.
-        dc.clip(0.0, 0.0, w as f64, h as f64);
-        paint_movie_pointer(dc, &shared_draw);
-        // Revision-browse badge (File▸Replay): drawn after the grid so it is
-        // never occluded, but before the test marker below.
-        paint_revision_badge(dc, &shared_draw, w as f64);
-        // Test marker: 8x8 square of 0xFEEDBE at top-left, drawn AFTER render_grid
-        // so it appears on top of the grid background and is visible in screenshots.
-        dc.fill_rect(0.0, 0.0, 8.0, 8.0, 254.0/255.0, 237.0/255.0, 190.0/255.0, 1.0);
-        // A repaint asked for during this paint (the grid's own chrome
-        // refresh, a status-line change) belongs to the next frame: the
-        // adapter schedules it here, once per frame.
-        #[cfg(target_arch = "wasm32")]
-        rswidgets::backends_wasm_adapter::flush_pending_frame();
+        paint_canvas(dc, &shared_draw, w, h);
     }));
     eprintln!("PHASE: after_set_draw_callback");
     let _ = std::fs::write("/tmp/gui_setup_phase2.txt", "after_set_draw_callback\n");
@@ -9659,6 +9684,279 @@ mod gutter_cycle_tests {
             Some((1, 5, 1, 3)),
             "a left-margin value on main row 5 extends the used rows"
         );
+    }
+}
+
+#[cfg(test)]
+mod click_mapping_tests {
+    use super::*;
+
+    /// A workbook with at least `main_rows` x `main_cols` main cells, so every
+    /// cell a test names actually exists.
+    fn grid_app(main_rows: usize, main_cols: usize) -> crate::gui::App {
+        let mut app = crate::gui::App::new_with_paths(Vec::new());
+        let grid = &mut app.core.workbook.active_sheet_mut().grid;
+        while grid.main_rows() < main_rows {
+            grid.grow_main_row_at_bottom();
+        }
+        while grid.main_cols() < main_cols {
+            grid.grow_main_col_at_right();
+        }
+        app
+    }
+
+    /// The real GUI state around `app`, with the production [`handle_click`]
+    /// registered as the canvas's click callback on a headless canvas.
+    ///
+    /// `run_gui`'s setup is host-bound (a window, a menu bar, dialogs), so this
+    /// builds the parts the click path reads and wires the one callback under
+    /// test. Nothing about the mapping is reimplemented: a click here is
+    /// exactly what a host click runs.
+    fn gui_state(app: &'static crate::gui::App) -> Rc<GuiState> {
+        let rxapp = rswidgets::App::init().expect("headless backend init");
+        // Widget handles are created *before* `rxapp` moves into the state
+        // (the same ordering `run_gui` uses).
+        let window = rxapp.new_window().unwrap();
+        let canvas = rxapp.new_canvas().unwrap();
+        let scrolled = rxapp.new_scrolled_window().unwrap();
+        let formula_entry = rxapp.new_entry().unwrap();
+        let addr_label = rxapp.new_label("").unwrap();
+        let hints_label = rxapp.new_label("").unwrap();
+        let formula_status = rxapp.new_label("").unwrap();
+        let (w, h) = (1600, 1200);
+        canvas.set_content_size(w, h);
+        let state = Rc::new(GuiState {
+            app: app as *const crate::gui::App as *mut crate::gui::App,
+            rxapp,
+            window,
+            menubar: std::cell::OnceCell::new(),
+            canvas: canvas.clone(),
+            formula_entry,
+            addr_label,
+            hints_label,
+            formula_status,
+            editing: Cell::new(false),
+            agg_drop: RefCell::new(None),
+            canvas_size: Cell::new((w, h)),
+            entry_clicked: Cell::new(false),
+            movie_pointer: Cell::new(None),
+            entry_shown: Cell::new((HEADER_ROWS, MARGIN_COLS)),
+            addr_shown: RefCell::new(String::new()),
+            hints_shown: RefCell::new(String::new()),
+            status_shown: RefCell::new(String::new()),
+            status_vis: Cell::new(false),
+            mode: Cell::new(GuiMode::Normal),
+            last_row: Cell::new(HEADER_ROWS),
+            last_col: Cell::new(MARGIN_COLS),
+            data_rows: Cell::new(40),
+            data_cols: Cell::new(40),
+            last_key: Cell::new(0),
+            key_counter: Cell::new(0),
+            clicked: Cell::new(false),
+            entry_processed_key: Cell::new(false),
+            last_alt_keyval: Cell::new(0),
+            entry_focused: Cell::new(true),
+            entry_seen: Cell::new(true),
+            clipboard: RefCell::new(String::new()),
+            pending_scope: Cell::new(0),
+            padlocks: RefCell::new(Vec::new()),
+            gutter_cycle: Cell::new(None),
+            tab_bar: RefCell::new(None),
+            scrolled,
+            syncing_scroll: Cell::new(false),
+            sb_push: Cell::new((-1.0, -1.0, -1.0, -1.0, -1.0, -1.0)),
+            viewport_anchor: Cell::new(None),
+            displayed: RefCell::new(None),
+            return_pressed: Cell::new(false),
+        });
+        let rc = Rc::clone(&state);
+        canvas.on_click(Box::new(move |x, y| handle_click(x, y, &rc)));
+        state
+    }
+
+    /// The canvas as the user sees it: the state, plus a paint so the click
+    /// handler's idea of the viewport is the one on screen.
+    struct Canvas {
+        state: Rc<GuiState>,
+    }
+
+    impl Canvas {
+        fn new(app: &'static crate::gui::App) -> Self {
+            let state = gui_state(app);
+            let canvas = Self { state };
+            // The host's frame: the same `paint_canvas` the draw callback
+            // runs. `render_grid` publishes the displayed lists on the way
+            // through, so after this the click handler and the user agree on
+            // what is on screen.
+            let mut dc = rswidgets::backends::headless::RecordingDrawContext::new();
+            paint_canvas(&mut dc, &canvas.state, 1600, 1200);
+            canvas
+        }
+
+        /// Paint another frame (what a host does after a click redraws).
+        fn repaint(&self) {
+            let mut dc = rswidgets::backends::headless::RecordingDrawContext::new();
+            paint_canvas(&mut dc, &self.state, 1600, 1200);
+        }
+
+        /// The rows and columns `handle_click` will walk, read back from the
+        /// last paint (so the handler and the user agree on what is on
+        /// screen).
+        fn layout(&self) -> (Vec<usize>, Vec<usize>) {
+            self.state
+                .displayed
+                .borrow()
+                .clone()
+                .expect("the canvas was painted, so it has a layout")
+        }
+
+        /// Dispatch a click through the canvas callback `run_gui` registered
+        /// (the zork host's, which fires exactly that closure).
+        #[cfg(feature = "zork")]
+        fn click(&self, x: f64, y: f64) {
+            let id = *self.state.canvas.as_ref() as usize;
+            rswidgets::backends::zork::pointer_click(id, x, y);
+        }
+        #[cfg(not(feature = "zork"))]
+        fn click(&self, x: f64, y: f64) {
+            unimplemented!()
+        }
+
+        /// What the click selected, as the formula bar would show it.
+        fn selected(&self) -> String {
+            let grid = &self.state.app_ref().core.workbook.active_sheet().grid;
+            formula_addr_label(self.state.last_row.get(), self.state.last_col.get(), grid)
+        }
+
+        /// The display index of the band a y-coordinate is in, by the same
+        /// rule `handle_click` uses.
+        fn band(&self, y: f64) -> usize {
+            ((y - header_h()) / row_h()) as usize
+        }
+
+        /// x at the centre of displayed column `col`, walked the way
+        /// `handle_click` walks it.
+        fn column_centre(&self, col: usize) -> f64 {
+            let (_, cols) = self.layout();
+            let mc = grid_sheet(&self.state).grid.main_cols();
+            let mut cx = row_label_w();
+            for c in cols {
+                let w = display_col_width(grid_sheet(&self.state), c, mc) as f64 * char_w();
+                if c == col {
+                    return cx + w / 2.0;
+                }
+                cx += w;
+            }
+            panic!("column {col} is not displayed");
+        }
+
+        /// y at the centre of the band at display index `ri`.
+        fn row_band_centre(&self, ri: usize) -> f64 {
+            header_h() + ri as f64 * row_h() + row_h() / 2.0
+        }
+    }
+
+    fn grid_sheet(state: &GuiState) -> &crate::ops::SheetState {
+        &state.app_ref().core.workbook.active_sheet()
+    }
+
+    /// A click at the centre of a named cell selects that cell.
+    ///
+    /// The addresses are ordinary spreadsheet ones -- a letter and the main
+    /// row's number -- and the rows are chosen to span the top, middle and
+    /// bottom of the sheet. A click that resolves into the *footer* band
+    /// instead of the main band selects the same letter with a `_` in it
+    /// (`B_1`, `B_2`, ...): the footer is where a row's number restarts, so a
+    /// main cell mistaken for a footer one reads as the letter followed by
+    /// that footer row's index.
+    /// Without the zork host there is no way to dispatch a click into a
+    /// callback the common `Canvas` keeps private, so the two tests below
+    /// report why rather than a vacuous pass.
+    #[cfg(not(feature = "zork"))]
+    #[test]
+    fn clicking_a_named_cell_selects_that_cell() {
+        eprintln!("note: click mapping needs the zork host (`--features gui,zork`); skipped");
+    }
+    #[cfg(feature = "zork")]
+    #[test]
+    fn clicking_a_named_cell_selects_that_cell() {
+        let _zoom = ViewZoomGuard::new();
+        let app = Box::leak(Box::new(grid_app(20, 8)));
+        let app: &'static crate::gui::App = app;
+        for (main_row, main_col) in [(0usize, 0usize), (0, 1), (1, 1), (5, 3), (19, 7)] {
+            let canvas = Canvas::new(app);
+            let col = MARGIN_COLS + main_col;
+            let want = crate::addr::ui_column_fragment(col, canvas.state.app_ref().core.workbook.active_sheet().grid.main_cols())
+                + &(main_row + 1).to_string();
+            let x = canvas.column_centre(col);
+            let ri = canvas
+                .layout()
+                .0
+                .iter()
+                .position(|&r| r == HEADER_ROWS + main_row)
+                .unwrap_or_else(|| panic!("{want}'s row is in the viewport"));
+            let y = canvas.row_band_centre(ri);
+            canvas.click(x, y);
+            assert_eq!(
+                canvas.selected(),
+                want,
+                "a click at the centre of {want} ({x}, {y}) must select {want}",
+            );
+        }
+    }
+
+    /// Every row band in the viewport maps to its own row.
+    ///
+    /// This is the property a click depends on and cannot get from
+    /// arithmetic: a band is 20px of surface, and a click anywhere in it must
+    /// select the cell the user sees there. It is checked *after* a paint, by
+    /// clicking the band and reading the formula bar back -- so a viewport
+    /// that scrolls or re-anchors (a click centres the cursor, which moves
+    /// every band under it) shows up as "clicked the band labelled 3, got
+    /// something else".
+    #[cfg(not(feature = "zork"))]
+    #[test]
+    fn every_painted_row_band_selects_its_own_row() {
+        eprintln!("note: click mapping needs the zork host (`--features gui,zork`); skipped");
+    }
+    #[cfg(feature = "zork")]
+    #[test]
+    fn every_painted_row_band_selects_its_own_row() {
+        let _zoom = ViewZoomGuard::new();
+        let app: &'static crate::gui::App = Box::leak(Box::new(grid_app(40, 4)));
+        let canvas = Canvas::new(app);
+        let (rows, _) = canvas.layout();
+        assert!(rows.len() > 10, "the viewport must show a full screen of rows");
+        let mc = canvas.state.app_ref().core.workbook.active_sheet().grid.main_cols();
+        for band in 0..rows.len() {
+            // Re-paint: the previous click may have centred the viewport, so
+            // the band index has to be resolved against the frame on screen.
+            canvas.repaint();
+            let (rows, _) = canvas.layout();
+            let Some(&row) = rows.get(band) else { continue };
+            let label = crate::addr::ui_row_label(
+                row,
+                canvas.state.app_ref().core.workbook.active_sheet().grid.main_rows(),
+            );
+            canvas.click(canvas.column_centre(MARGIN_COLS), canvas.row_band_centre(band));
+            let (hit_row, _) = (canvas.state.last_row.get(), canvas.state.last_col.get());
+            let want = crate::addr::sheet_cursor_to_addr(
+                crate::addr::LogicalRow(row),
+                crate::addr::GlobalCol(MARGIN_COLS),
+                crate::addr::MainRows(canvas.state.app_ref().core.workbook.active_sheet().grid.main_rows()),
+                crate::addr::MainCols(mc),
+            );
+            let got = crate::addr::sheet_cursor_to_addr(
+                crate::addr::LogicalRow(hit_row),
+                crate::addr::GlobalCol(canvas.state.last_col.get()),
+                crate::addr::MainRows(canvas.state.app_ref().core.workbook.active_sheet().grid.main_rows()),
+                crate::addr::MainCols(mc),
+            );
+            assert_eq!(
+                got, want,
+                "clicking the band labelled {label:?} (band {band}) must select that row",
+            );
+        }
     }
 }
 

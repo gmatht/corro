@@ -16,7 +16,11 @@
 // The toolkit's own adapter, where one applies. Deliberately *not* selected by
 // `gui-core`: that feature is deliberately toolkit-free, so naming GTK/NWG here
 // would drag a toolkit onto a headless build.
-#[cfg(all(feature = "gui", target_os = "linux"))]
+// `not(feature = "zork")` matches the `lib.rs` gate on that module: the zork
+// feature replaces the platform adapters, so naming the GTK one under
+// `gui,zork` is an unresolved import (which is how this combination went
+// unbuildable).
+#[cfg(all(feature = "gui", target_os = "linux", not(feature = "zork")))]
 pub use rswidgets::backends_gtk_adapter::{CheckButton, DropDown, RadioButton};
 
 #[cfg(all(feature = "gui", windows))]
@@ -42,8 +46,11 @@ pub use rswidgets::backends_nwg_adapter::{CheckButton, DropDown, RadioButton};
 // two arms above already name these types on a GTK desktop, so a predicate
 // that also matched there would import them twice (E0252). The original
 // comment said as much and this keeps that half of it.
+// `feature = "zork"` is the third source: that feature turns off every
+// adapter arm above (`lib.rs` gates them on `not(feature = "zork")`), so a
+// `gui,zork` build takes the prelude even on Linux.
 #[cfg(all(
     any(feature = "gui", feature = "gui-core"),
-    not(all(feature = "gui", any(target_os = "linux", windows)))
+    not(all(feature = "gui", any(target_os = "linux", windows), not(feature = "zork")))
 ))]
 pub use rswidgets::prelude::{CheckButton, DropDown, RadioButton};
