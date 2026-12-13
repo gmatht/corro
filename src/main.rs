@@ -1431,6 +1431,11 @@ OPTIONS:\n\
 
 /// Current and peak resident memory in KiB, from `/proc/self/status`.
 /// Returns `None` where that file is absent.
+///
+/// Gated with its caller (`rss_report`): a browser has no `/proc`, and leaving
+/// the pair compiled on wasm32 makes CI's `-D warnings` report two dead
+/// functions instead of a wasm build.
+#[cfg(not(target_arch = "wasm32"))]
 fn rss_kib() -> Option<(u64, u64)> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     let field = |name: &str| {
@@ -1445,6 +1450,13 @@ fn rss_kib() -> Option<(u64, u64)> {
 
 /// Print one memory checkpoint when `CORRO_RSS_STATS` is set. Uses stdout,
 /// because the app sends stderr to its debug log.
+///
+/// Gated to match its call sites: every `rss_report` call in `try_main` and
+/// `export_workbook_to_path` is on a path that is `cfg(not(wasm32))` too (the
+/// path-taking export), so a browser build has no caller and CI's
+/// `-D warnings` reports it as dead. A browser has no `/proc` to report from
+/// anyway; `CORRO_RSS_STATS` is a benchmark hook for the CLI.
+#[cfg(not(target_arch = "wasm32"))]
 fn rss_report(stage: &str) {
     if std::env::var_os("CORRO_RSS_STATS").is_none() {
         return;
@@ -1496,8 +1508,14 @@ fn load_workbook_for_export(path: &std::path::Path) -> Result<corro::ops::Workbo
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 /// A buffered file for a streaming export, or a clear error.
+///
+/// Every call is inside `export_workbook_to_path`, so this is gated to match
+/// it. The path-taking export is a `std::fs` operation with no browser
+/// equivalent -- wasm saves through `save_file_content` -- so the gate belongs
+/// on the whole export path, and leaving it off this helper alone breaks the
+/// build with E0425 at the three call sites.
+#[cfg(not(target_arch = "wasm32"))]
 fn export_writer(
     path: &std::path::Path,
     what: &str,
@@ -1507,6 +1525,7 @@ fn export_writer(
     Ok(std::io::BufWriter::with_capacity(1 << 20, file))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn export_workbook_to_path(
     workbook: &corro::ops::WorkbookState,
     path: &std::path::Path,
