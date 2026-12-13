@@ -1955,13 +1955,20 @@ fn render_grid_body_inner(
             &vp.row_agg_func,
         );
     }
-    // The body origin, not the window origin: `dc` is the whole window, and
-    // the canvas starts one menu bar plus one formula bar below its top.
-    // `render_to` and the two header painters all draw from the top of the
-    // sheet, so all three are shifted by that amount -- the header strip is
-    // painted *last* so it lands on top of whatever the cell grid drew in the
-    // body's first rows.
-    let body_y = 2.0 * header_h();
+    // The sheet renderer works in *canvas* space: `render_to` and the two
+    // header painters all draw from the top-left of the grid, and a click is
+    // measured the same way (`handle_click` takes `y - header_h()` as the row
+    // band). So no origin shift belongs here -- a host that paints into a
+    // larger surface (the movie raster, with the window chrome above it)
+    // offsets the *surface*, which is what `RasterDrawContext::set_origin`
+    // exists for, and what its "applied exactly once" test pins.
+    //
+    // This used to add `2 * header_h()` here on the belief that `dc` was the
+    // whole window. That put every painted band 72px below the band a click
+    // resolved to: clicking the first row selected a cell four rows further
+    // down, which on a fresh 1x1 sheet (mostly footer rows) reads as `A_1` for
+    // a click on A1.
+    let body_y = 0.0;
     render_to(
         &grid,
         &mut Translated(dc, body_y),

@@ -618,6 +618,122 @@ mod tests {
         );
     }
 
+    /// The reported case, end to end on the real renderer: a click on the
+    /// first main row's band addresses that row (A1), not a footer cell
+    /// (A_1) four bands further down.
+    ///
+    /// This is the shape the bug took on a fresh sheet: the viewport is one
+    /// main row followed by footer rows, so a paint/click offset of a few rows
+    /// turns "clicked A1" into "selected A_1" -- a *different cell*, same
+    /// column letter, footer rather than main.
+    #[test]
+    fn clicking_the_first_main_rows_band_addresses_that_row() {
+        use crate::addr::{cell_ref_text, sheet_cursor_to_addr, GlobalCol, LogicalRow, MainCols, MainRows};
+
+        let app = crate::gui::App::new_with_paths(Vec::new());
+        let (w, h) = (600, 400);
+        let mut dc = RasterDrawContext::new(w, h);
+        paint_sheet(&mut dc, &app, w, h);
+        let ppm = dc.into_ppm();
+        let body = &ppm[ppm.len() - (w as usize) * (h as usize) * 3..];
+
+        // The top of the painted cursor band (the cursor starts on A1).
+        let cursor_fill = crate::gui::gui_backend::chrome::palette().cell_cursor();
+        let mut top = None;
+        'outer: for y in 0..h as usize {
+            for x in 0..w as usize {
+                let i = (y * w as usize + x) * 3;
+                let px = [body[i] as f64 / 255.0, body[i + 1] as f64 / 255.0, body[i + 2] as f64 / 255.0];
+                if (px[0] - cursor_fill.0).abs() < 0.02
+                    && (px[1] - cursor_fill.1).abs() < 0.02
+                    && (px[2] - cursor_fill.2).abs() < 0.02
+                {
+                    top = Some(y);
+                    break 'outer;
+                }
+            }
+        }
+        let top = top.expect("the cursor cell is painted") as f64;
+        let y = top + crate::gui::gui_backend::row_h() / 2.0;
+
+        // What `handle_click` resolves for that y.
+        let (rows, _) = crate::ui_core::visible_row_indices(
+            &app.core.workbook.active_sheet(),
+            app.core.cursor,
+            rows_for_height(h),
+            0,
+        );
+        let band = ((y - crate::gui::gui_backend::header_h()) / crate::gui::gui_backend::row_h()) as usize;
+        let row = rows.get(band).copied().unwrap_or(usize::MAX);
+
+        let grid = &app.core.workbook.active_sheet().grid;
+        let clicked = sheet_cursor_to_addr(
+            LogicalRow(row),
+            GlobalCol(crate::grid::MARGIN_COLS),
+            MainRows(grid.main_rows()),
+            MainCols(grid.main_cols()),
+        );
+        assert_eq!(
+            cell_ref_text(&clicked, grid.main_cols()),
+            "A1",
+            "a click at y={y} (the band the cursor cell is painted in) must address A1, not {:?}",
+            cell_ref_text(&clicked, grid.main_cols()),
+        );
+    }
+
+    /// A click at a band's y must select the row that band *paints*.
+    ///
+    /// The two must agree or the sheet is unusable: `render_grid_body` puts
+    /// row `i` of the display list at `header_h() + i * row_h()` (canvas
+    /// space), and `handle_click` recovers the same index with
+    /// `(y - header_h()) / row_h`. Anything that shifts the paint and not the
+    /// click -- or the reverse -- lands a click on a different row from the
+    /// one under the pointer. On a fresh 1x1 sheet, where the viewport is one
+    /// main row followed by footer rows, a few rows of error is enough to
+    /// answer a click on A1 with the footer cell `A_1`.
+    #[test]
+    fn a_painted_band_and_a_click_at_its_y_name_the_same_row() {
+        let app = crate::gui::App::new_with_paths(Vec::new());
+        let (w, h) = (600, 400);
+        let mut dc = RasterDrawContext::new(w, h);
+        paint_sheet(&mut dc, &app, w, h);
+        let ppm = dc.into_ppm();
+        let body = &ppm[ppm.len() - (w as usize) * (h as usize) * 3..];
+
+        let cursor_fill = crate::gui::gui_backend::chrome::palette().cell_cursor();
+        let mut top = None;
+        'rows: for y in 0..h as usize {
+            for x in 0..w as usize {
+                let i = (y * w as usize + x) * 3;
+                let px = [body[i] as f64 / 255.0, body[i + 1] as f64 / 255.0, body[i + 2] as f64 / 255.0];
+                if (px[0] - cursor_fill.0).abs() < 0.02
+                    && (px[1] - cursor_fill.1).abs() < 0.02
+                    && (px[2] - cursor_fill.2).abs() < 0.02
+                {
+                    top = Some(y);
+                    break 'rows;
+                }
+            }
+        }
+        let top = top.expect("the cursor cell is painted");
+        let header_h = crate::gui::gui_backend::header_h();
+        let row_h = crate::gui::gui_backend::row_h();
+        let clicked_band = ((top as f64 - header_h) / row_h) as usize;
+        let painted_band = ((top as f64 - header_h) / row_h).round() as usize;
+        assert_eq!(
+            clicked_band, painted_band,
+            "the cursor cell is painted at y={top}; a click there resolves to band {clicked_band}, \
+             but the band it is painted in is {painted_band}",
+        );
+        // The cursor is on A1, so band 0 of the main rows: its top must be
+        // one header strip down, not several.
+        assert!(
+            top < (header_h + 2.0 * row_h) as usize,
+            "A1's band starts at y={top}, which is {} rows below the header strip",
+            ((top as f64 - header_h) / row_h).round(),
+        );
+    }
+
     /// The origin offset must be applied exactly once: applying it in both
     /// `draw_text` and the `fill_rect` it draws glyphs through pushed text one
     /// chrome-height below its cell (off-frame for the sheet body).
