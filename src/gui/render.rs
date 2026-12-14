@@ -267,7 +267,7 @@ fn cell_display_at(g: &GridBox, logical_row: usize, hr: usize, mr: usize, c: usi
 }
 
 /// Build a CellAddr from logical row/col coordinates.
-fn cell_addr_for_coords(logical_row: usize, hr: usize, mr: usize, c: usize, lm: usize, mc: usize) -> CellAddr {
+pub(crate) fn cell_addr_for_coords(logical_row: usize, hr: usize, mr: usize, c: usize, lm: usize, mc: usize) -> CellAddr {
     if logical_row < hr {
         let hdr_row = logical_row as u32;
         if c < lm {
