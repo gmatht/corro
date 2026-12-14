@@ -1536,6 +1536,18 @@ pub fn rendered_width_for_column(grid: &Grid, global_col: usize) -> Option<usize
 
 // ── Viewport functions (shared by ratatui and pancurses backends) ─────────
 
+/// The footer rows (counting from the first footer row) a "whole list"
+/// request to [`visible_row_indices`] is allowed to name.
+///
+/// BOTH bands are ~1e9 (`HEADER_ROWS = FOOTER_ROWS = 999_999_999`), so a
+/// request that is not a viewport -- the one caller is
+/// `cursor_display_row_index`, which wants every row the list can hold -- would
+/// otherwise name a footer row per unit of `dim`. What it actually needs is the
+/// footer rows a window can return around a cursor: the cursor window (a
+/// handful) and at most one screen of rows below it. A real viewport's `dim` is
+/// far below this, so renderers get exactly the rows they always did.
+pub const DEFAULT_VIEWPORT_ROWS: usize = 1_000;
+
 pub fn visible_row_indices(
     state: &SheetState,
     cursor: SheetCursor,
@@ -1555,6 +1567,15 @@ pub fn visible_row_indices(
         .iter()
         .map(|&r| hr + mr + r as usize)
         .collect();
+    // How many rows the windows below may name. Not the caller's `dim` raw:
+    // a caller can ask for a whole band (`cursor_display_row_index` wants
+    // every row the list can hold), and both bands are ~1e9, so a `dim`-wide
+    // window would name a billion rows -- half a minute per call, and
+    // `capacity_overflow` once two such lists are alive. A viewport-sized
+    // `dim` is far below both caps, so renderers get exactly the windows
+    // they always did. See `DEFAULT_VIEWPORT_ROWS`.
+    let header_room = dim.max(1).min(HEADER_ROWS);
+    let footer_room = dim.max(1).min(DEFAULT_VIEWPORT_ROWS);
     if cursor.row < hr {
         let window = 5usize;
         let lo = cursor.row.saturating_sub(window / 2);
@@ -1565,7 +1586,7 @@ pub fn visible_row_indices(
             }
         }
         let so_far = header_rows.len() + main_order.len() + footer_rows.len();
-        let can_add = dim.saturating_sub(so_far).min(hr.saturating_sub(hi + 1));
+        let can_add = header_room.saturating_sub(so_far).min(hr.saturating_sub(hi + 1));
         for r in (hi + 1)..(hi + 1 + can_add) {
             header_rows.push(r);
         }
@@ -1580,27 +1601,40 @@ pub fn visible_row_indices(
         }
     }
     let content_count = header_rows.len() + main_order.len() + footer_rows.len();
-    let blank_needed = dim.saturating_sub(content_count);
+    let blank_needed = footer_room.saturating_sub(content_count);
     if cursor.row >= hr + mr {
         let lo = cursor.row;
         let hi = (lo + 2).min(hr + mr + FOOTER_ROWS - 1);
-        for i in 0..dim {
+        // There are `lo - (hr + mr)` footer rows above the cursor at most,
+        // so bound the loop there. Bounding it by `dim` (it used to be
+        // exactly that) made a caller asking for the whole list with
+        // `usize::MAX` -- which `cursor_display_row_index` used to pass --
+        // push ~2^64 no-op rows into `footer_rows`, and the vector's growth
+        // aborted the process (`capacity_overflow`). That was every grid
+        // click in a wasm page. The band is ~1e9 rows deep too, so cap the
+        // walk at one viewport: rows further above the cursor are covered by
+        // the forward fill, not by this window.
+        let above = (lo - (hr + mr)).min(DEFAULT_VIEWPORT_ROWS);
+        for i in 0..above {
             let r = lo.saturating_sub(1 + i);
             if r >= hr + mr {
                 footer_rows.push(r);
             }
         }
         let so_far = header_rows.len() + main_order.len() + footer_rows.len();
-        if so_far < dim {
-            let remaining = dim - so_far;
+        if so_far < footer_room {
+            // Fill forward only as far as `footer_room` asks for, and only
+            // inside the band: its end is `hr + mr + FOOTER_ROWS`, so that
+            // bounds the loop no matter how large `dim` is.
+            let remaining =
+                (footer_room - so_far).min((hr + mr + FOOTER_ROWS).saturating_sub(hi + 1));
             for i in 0..remaining {
-                let r = hi + 1 + i;
-                if r < hr + mr + FOOTER_ROWS {
-                    footer_rows.push(r);
-                }
+                footer_rows.push(hi + 1 + i);
             }
         }
     } else {
+        // The blank footer fill names rows up to the viewport-sized
+        // `footer_room`, never the caller's raw `dim`.
         for i in 0..blank_needed {
             footer_rows.push(hr + mr + i);
         }
@@ -1692,8 +1726,19 @@ pub fn cursor_display_row_index(state: &SheetState, cursor: SheetCursor) -> usiz
             .unwrap_or(0);
         return n_headers + idx;
     }
-    // Footer row: after headers and the whole body.
-    n_headers + main_order.len()
+    // Footer row: after headers and the whole body, plus the footer rows
+    // the list names above the cursor.
+    //
+    // `visible_row_indices` pads the footer band *upward* (so the cursor sits
+    // mid-screen), so a footer row's position is not "end of the list". The
+    // rows it names above the cursor are exactly `min(cursor - band start,
+    // DEFAULT_VIEWPORT_ROWS)` of them -- the same bound it applies -- so that
+    // count is the offset. Asking the list builder instead would mean either
+    // cloning the grid or passing a `dim` of ~1e9, and both bands ARE ~1e9:
+    // a `dim`-wide request named a billion rows per click.
+    let footer_start = hr + mr;
+    let above = (cursor.row - footer_start).min(DEFAULT_VIEWPORT_ROWS);
+    n_headers + main_order.len() + above
 }
 
 /// The cursor's index within the column list `visible_col_indices` anchors
@@ -2396,6 +2441,87 @@ pub(crate) static URL_OPENER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `visible_row_indices` must build a list bounded by the rows that
+    /// exist, whatever `dim` it is asked for.
+    ///
+    /// Regression (wasm): a grid click calls `cursor_display_row_index`,
+    /// which used to ask for the whole list with `dim = usize::MAX`. In the
+    /// no-footer-content branch -- a fresh sheet -- the blank-footer fill
+    /// ran `dim` times and pushed `usize::MAX` rows, so the vector aborted
+    /// the module with `capacity_overflow` ("unreachable") on the first
+    /// click. The footer band is `FOOTER_ROWS` rows, so the list cannot be
+    /// longer than `HEADER_ROWS + main_rows + FOOTER_ROWS`; anything beyond
+    /// that is invented rows, and the time spent making them is what turned
+    /// a click into a multi-second hang before the abort.
+    #[test]
+    fn visible_row_indices_stays_bounded_for_any_dim() {
+        let hr = HEADER_ROWS;
+        let mr = 3;
+        // A blank sheet (no footer content) and one with footer content:
+        // the blank footer fill and the forward fill are separate branches.
+        for with_footer_content in [false, true] {
+            let mut state = SheetState::new(mr, 3);
+            if with_footer_content {
+                state.grid.set(
+                    &crate::grid::CellAddr::Footer {
+                        row: 0,
+                        col: crate::grid::ColumnAddr::Left(MARGIN_COLS - 1),
+                    },
+                    "TOTAL".into(),
+                );
+            }
+            let bound = hr + mr + FOOTER_ROWS;
+            for &row in &[hr - 1, hr, hr + mr - 1, hr + mr, hr + mr + FOOTER_ROWS - 1] {
+                let cursor = SheetCursor { row, col: MARGIN_COLS };
+                let (list, _) = visible_row_indices(&state, cursor, usize::MAX, 0);
+                assert!(
+                    list.len() <= bound,
+                    "row {row} (footer content: {with_footer_content}): \
+                     {} rows returned, more than the {bound} that exist",
+                    list.len()
+                );
+            }
+        }
+    }
+
+    /// `cursor_display_row_index` must locate the cursor in the list without
+    /// unbounded work, and must do it for a click on the footer band too.
+    ///
+    /// The sheet's bands are ~1e9 rows each, so "ask for every row" is only
+    /// affordable if the helper names the few rows a window can return: the
+    /// whole call here is a handful of rows, where the unbounded version took
+    /// ~30s per click even before it aborted.
+    #[test]
+    fn cursor_display_row_index_is_bounded_on_a_blank_sheet() {
+        let hr = HEADER_ROWS;
+        let mr = 3;
+        let state = SheetState::new(mr, 3);
+        // Footer-band rows: the band a click lands on most, and the one whose
+        // position this change fixes. (The header band's position is a
+        // separate question.)
+        for &row in &[hr + mr, hr + mr + 1, hr + mr + FOOTER_ROWS - 1] {
+            let cursor = SheetCursor { row, col: MARGIN_COLS };
+            // Bound the allocation directly rather than the clock: a debug
+            // build can push a lot before a second passes.
+            let (list, _) = visible_row_indices(
+                &state,
+                cursor,
+                HEADER_ROWS + mr + DEFAULT_VIEWPORT_ROWS,
+                0,
+            );
+            assert!(
+                list.len() <= hr + mr + DEFAULT_VIEWPORT_ROWS,
+                "row {row}: {} rows in the whole-list request",
+                list.len()
+            );
+            let idx = cursor_display_row_index(&state, cursor);
+            assert!(
+                list.iter().position(|&r| r == row) == Some(idx),
+                "row {row}: cursor_display_row_index says {idx}"
+            );
+        }
+    }
 
     #[test]
     fn hyperlink_target_accepts_known_schemes() {
