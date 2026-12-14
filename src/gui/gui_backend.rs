@@ -1456,8 +1456,8 @@ fn displayed_rows(state: &GuiState) -> Vec<usize> {
         let app = state.app_mut();
         let sheet = app.core.workbook.active_sheet_mut();
         // The body, not the terminal's window: that one pads a window with
-        // rows from the 999_999_999-row header band *above* the cursor, which
-        // pushes a one-row body off screen (see `visible_main_row_indices`).
+        // rows from the 999_999_999-row header band *above* the cursor, so a
+        // short body is pushed off screen (see `visible_main_row_indices`).
         ui_core::visible_main_row_indices(sheet, app.core.cursor, state.data_rows.get(), prev)
     };
 
