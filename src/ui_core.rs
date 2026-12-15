@@ -1536,6 +1536,103 @@ pub fn rendered_width_for_column(grid: &Grid, global_col: usize) -> Option<usize
 
 // ── Viewport functions (shared by ratatui and pancurses backends) ─────────
 
+/// The main (body) columns to display, `cols` wide, starting at the body
+/// origin and extending to the right edge.
+///
+/// The body is `MARGIN_COLS .. MARGIN_COLS + main_cols` and the right margin
+/// follows it. A GUI sizes its viewport in pixels, so it wants the body from
+/// its first column to whatever fills the width, then the right margin -- not
+/// `visible_col_indices`' terminal window, whose 702-wide left margin can take
+/// the whole list and leave a single body column on screen (the sheet then
+/// looks like one white cell in a grey field).
+///
+/// The body grows to `cols`, and `prev_start` scrolls the window within it.
+pub fn visible_main_col_indices(
+    state: &mut SheetState,
+    cols: usize,
+    prev_start: usize,
+) -> Vec<usize> {
+    let lm = MARGIN_COLS;
+    let cols = cols.max(1);
+    // Grow the body so the viewport is body rather than right-margin filler.
+    while state.grid.main_cols() < cols {
+        state.grid.grow_main_col_at_right();
+    }
+    let mc = state.grid.main_cols();
+    let win = cols.min(mc).max(1);
+    let max_start = mc.saturating_sub(win);
+    let start = prev_start.min(max_start);
+    let mut out: Vec<usize> = (start..start + win).map(|c| lm + c).collect();
+    out.extend((0..cols.saturating_sub(out.len())).map(|i| lm + mc + i));
+    out
+}
+
+/// The main (body) rows to display, `rows` tall, anchored on the cursor, with
+/// the footer band under them.
+///
+/// `visible_row_indices` is the terminal's row list: it also pads a window
+/// with rows from the *header* band (999_999_999 of them) above the cursor,
+/// and it clamps itself to the list it built *before* the body existed. A GUI
+/// sizes its viewport in pixels, so it wants the body: a little header context
+/// for orientation, the body window (grown to fill the viewport), then the
+/// footer band.
+///
+/// The body grows to `rows` here, before the window is computed. The caller
+/// has already raised the cursor's floor, so growth is one-way.
+pub fn visible_main_row_indices(
+    state: &mut SheetState,
+    cursor: SheetCursor,
+    rows: usize,
+    prev_start: usize,
+) -> (Vec<usize>, usize) {
+    let rows = rows.max(1);
+    while state.grid.main_rows() < rows {
+        state.grid.grow_main_row_at_bottom();
+    }
+    let hr = HEADER_ROWS;
+    let mr = state.grid.main_rows();
+    // A little header context above the body, never more than the viewport
+    // can hold with the body still on screen.
+    let header_rows = rows.saturating_sub(mr).min(2);
+
+    // The body window: the rest of the viewport, scrolled to keep the cursor.
+    let win = rows.saturating_sub(header_rows).min(mr).max(1);
+    let cursor_main = if cursor.row >= hr && cursor.row < hr + mr {
+        cursor.row - hr
+    } else if cursor.row < hr {
+        0
+    } else {
+        mr - 1
+    };
+    let max_start = mr.saturating_sub(win);
+    let mut start = prev_start.min(max_start);
+    if cursor_main < start {
+        start = cursor_main;
+    } else if cursor_main >= start + win {
+        start = cursor_main + 1 - win;
+    }
+    let end = (start + win).min(mr);
+
+    let mut out: Vec<usize> = (0..header_rows).map(|i| hr - 1 - i).rev().collect();
+    out.extend((start..end).map(|r| hr + r));
+    // The footer band under the body, as many rows as the viewport has left.
+    let footer_rows = rows.saturating_sub(out.len());
+    out.extend((0..footer_rows).map(|i| hr + mr + i));
+    (out, start)
+}
+
+/// The footer rows (counting from the first footer row) a "whole list"
+/// request to [`visible_row_indices`] is allowed to name.
+///
+/// BOTH bands are ~1e9 (`HEADER_ROWS = FOOTER_ROWS = 999_999_999`), so a
+/// request that is not a viewport -- the one caller is
+/// `cursor_display_row_index`, which wants every row the list can hold -- would
+/// otherwise name a footer row per unit of `dim`. What it actually needs is the
+/// footer rows a window can return around a cursor: the cursor window (a
+/// handful) and at most one screen of rows below it. A real viewport's `dim` is
+/// far below this, so renderers get exactly the rows they always did.
+pub const DEFAULT_VIEWPORT_ROWS: usize = 1_000;
+
 pub fn visible_row_indices(
     state: &SheetState,
     cursor: SheetCursor,
@@ -1555,6 +1652,15 @@ pub fn visible_row_indices(
         .iter()
         .map(|&r| hr + mr + r as usize)
         .collect();
+    // How many rows the windows below may name. Not the caller's `dim` raw:
+    // a caller can ask for a whole band (`cursor_display_row_index` wants
+    // every row the list can hold), and both bands are ~1e9, so a `dim`-wide
+    // window would name a billion rows -- half a minute per call, and
+    // `capacity_overflow` once two such lists are alive. A viewport-sized
+    // `dim` is far below both caps, so renderers get exactly the windows
+    // they always did. See `DEFAULT_VIEWPORT_ROWS`.
+    let header_room = dim.max(1).min(HEADER_ROWS);
+    let footer_room = dim.max(1).min(DEFAULT_VIEWPORT_ROWS);
     if cursor.row < hr {
         let window = 5usize;
         let lo = cursor.row.saturating_sub(window / 2);
@@ -1565,7 +1671,7 @@ pub fn visible_row_indices(
             }
         }
         let so_far = header_rows.len() + main_order.len() + footer_rows.len();
-        let can_add = dim.saturating_sub(so_far).min(hr.saturating_sub(hi + 1));
+        let can_add = header_room.saturating_sub(so_far).min(hr.saturating_sub(hi + 1));
         for r in (hi + 1)..(hi + 1 + can_add) {
             header_rows.push(r);
         }
@@ -1580,27 +1686,40 @@ pub fn visible_row_indices(
         }
     }
     let content_count = header_rows.len() + main_order.len() + footer_rows.len();
-    let blank_needed = dim.saturating_sub(content_count);
+    let blank_needed = footer_room.saturating_sub(content_count);
     if cursor.row >= hr + mr {
         let lo = cursor.row;
         let hi = (lo + 2).min(hr + mr + FOOTER_ROWS - 1);
-        for i in 0..dim {
+        // There are `lo - (hr + mr)` footer rows above the cursor at most,
+        // so bound the loop there -- and by one viewport, since the band is
+        // ~1e9 rows deep too. Bounding it by `dim` (it used to be exactly
+        // that) made a caller asking for the whole list with `usize::MAX` --
+        // which `cursor_display_row_index` used to pass -- push 2^64 no-op
+        // rows into `footer_rows`, and the vector's growth aborted the
+        // process (`capacity_overflow`). That was every grid click in a wasm
+        // page. Rows further above the cursor are covered by the forward
+        // fill, not by this window.
+        let above = (lo - (hr + mr)).min(DEFAULT_VIEWPORT_ROWS);
+        for i in 0..above {
             let r = lo.saturating_sub(1 + i);
             if r >= hr + mr {
                 footer_rows.push(r);
             }
         }
         let so_far = header_rows.len() + main_order.len() + footer_rows.len();
-        if so_far < dim {
-            let remaining = dim - so_far;
+        if so_far < footer_room {
+            // Fill forward only as far as `footer_room` asks for, and only
+            // inside the band: its end is `hr + mr + FOOTER_ROWS`, so that
+            // bounds the loop no matter how large `dim` is.
+            let remaining =
+                (footer_room - so_far).min((hr + mr + FOOTER_ROWS).saturating_sub(hi + 1));
             for i in 0..remaining {
-                let r = hi + 1 + i;
-                if r < hr + mr + FOOTER_ROWS {
-                    footer_rows.push(r);
-                }
+                footer_rows.push(hi + 1 + i);
             }
         }
     } else {
+        // The blank footer fill names rows up to the viewport-sized
+        // `footer_room`, never the caller's raw `dim`.
         for i in 0..blank_needed {
             footer_rows.push(hr + mr + i);
         }
@@ -1670,30 +1789,36 @@ pub fn visible_row_indices(
 /// address (a `HEADER_ROWS`-offset value near 1e9) would produce an anchor
 /// that scrolls the viewport millions of rows away.
 pub fn cursor_display_row_index(state: &SheetState, cursor: SheetCursor) -> usize {
-    let g = &state.grid;
-    let hr = HEADER_ROWS;
-    let mr = g.main_rows();
-    let main_order = g.sorted_main_rows();
-    let summary = g.content_summary();
-    let mut headers: Vec<usize> = summary.header_rows.iter().map(|&r| r as usize).collect();
-    headers.sort_unstable();
-    headers.dedup();
-    let n_headers = headers.len();
-
-    if cursor.row < hr {
-        // Header row: its own position among the sorted header rows.
-        return headers.iter().position(|&r| r == cursor.row).unwrap_or(0);
-    }
-    if cursor.row < hr + mr {
-        // Body row: after the header block, at its index in the sorted order.
-        let idx = main_order
-            .iter()
-            .position(|&r| hr + r == cursor.row)
-            .unwrap_or(0);
-        return n_headers + idx;
-    }
-    // Footer row: after headers and the whole body.
-    n_headers + main_order.len()
+    // Ask the list builder, not a second model of it.
+    //
+    // The previous body rebuilt the list from its parts -- header rows from
+    // the content summary, then main rows, then footers -- which is *not*
+    // what `visible_row_indices` returns: in the header and footer bands it
+    // prepends a cursor window (`window = 5`) so the cursor sits mid-screen,
+    // and in the footer band it pads rows above the cursor as well. The two
+    // disagreed by exactly that window, and an index that is too small makes
+    // `centre_on_cursor` anchor the viewport too far up: every click then
+    // re-scrolled the sheet so the bands slid under the pointer while the
+    // click handler kept resolving the band it was pressed at.
+    //
+    // Ask for every row the list can hold, with no window, so the cursor's
+    // position is unambiguous and cannot drift from the list the caller is
+    // about to render.
+    //
+    // "Every row" is HEADER_ROWS + main_rows + FOOTER_ROWS, and both bands
+    // are ~1e9 -- nobody wants that many rows, and asking for them was the
+    // wasm crash: with `usize::MAX` the footer fill pushed 2^64 rows and the
+    // module aborted (`capacity_overflow`) on the first grid click, and even
+    // with a sane bound the header window named a billion rows (~30s per
+    // click, unoptimised). What the position needs is every row the window
+    // functions can return around this cursor, so ask for exactly those: the
+    // header block (bounded by HEADER_ROWS), the body, and one viewport of
+    // footer band. `visible_row_indices` holds a viewport-sized `dim` to
+    // precisely that, so the list here is the list a renderer around this
+    // cursor would see.
+    let dim = HEADER_ROWS + state.grid.main_rows() + DEFAULT_VIEWPORT_ROWS;
+    let (all, _) = visible_row_indices(state, cursor, dim, 0);
+    all.iter().position(|&r| r == cursor.row).unwrap_or(0)
 }
 
 /// The cursor's index within the column list `visible_col_indices` anchors
@@ -2396,6 +2521,195 @@ pub(crate) static URL_OPENER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The GUI's column list is the body from its first column, then the
+    /// right margin -- and the body grows to fill the width.
+    ///
+    /// Regression (wasm): the GUI reused the terminal's windowed
+    /// `visible_col_indices`, whose left margin is 702 columns wide. On a
+    /// blank sheet that window was all margin, so the body showed one or two
+    /// columns ("only A, and a cell beside the cursor, are white") and the
+    /// rest of the sheet painted in margin grey.
+    #[test]
+    fn visible_main_cols_is_the_body_then_the_right_margin() {
+        let mut st = SheetState::new(1, 1);
+        let cols = visible_main_col_indices(&mut st, 30, 0);
+        assert_eq!(st.grid.main_cols(), 30, "the body grows to fill the width");
+        assert_eq!(cols.len(), 30);
+        assert_eq!(cols[0], MARGIN_COLS);
+        assert_eq!(cols[29], MARGIN_COLS + 29);
+        // A body already wider than the viewport leaves no room for the
+        // margin, and the margin is what follows the body.
+        let mut wide = SheetState::new(1, 40);
+        let cols = visible_main_col_indices(&mut wide, 30, 0);
+        assert_eq!(cols[29], MARGIN_COLS + 29);
+        let mut narrow = SheetState::new(1, 4);
+        let cols = visible_main_col_indices(&mut narrow, 30, 0);
+        assert_eq!(&cols[..4], &(MARGIN_COLS..MARGIN_COLS + 4).collect::<Vec<_>>()[..]);
+        // The body grew to fill the viewport, so the margin is not reached;
+        // the last column is body.
+        assert_eq!(cols[29], MARGIN_COLS + 29);
+        assert_eq!(narrow.grid.main_cols(), 30, "the body grew to the viewport");
+        // Scrolling within a body wider than the viewport keeps the window's
+        // left edge on the requested column.
+        let scrolled = visible_main_col_indices(&mut st, 10, 5);
+        assert_eq!(
+            scrolled,
+            (MARGIN_COLS + 5..MARGIN_COLS + 15).collect::<Vec<_>>()
+        );
+    }
+
+    /// The GUI's row list is the body, grown to the viewport, plus the footer
+    /// band -- not the terminal's header-padded window.
+    ///
+    /// Regression (wasm): a blank sheet is one body row among ~2e9 band rows,
+    /// and `visible_row_indices` pads a window with rows *above* the cursor --
+    /// from the header band. The body then came out one row tall in the
+    /// window, so the sheet was a single white cell in a grey field.
+    #[test]
+    fn visible_main_rows_is_the_body_filling_the_viewport() {
+        let hr = HEADER_ROWS;
+        let mut state = SheetState::new(1, 2);
+        let cursor = SheetCursor { row: hr, col: MARGIN_COLS };
+        let (rows, _) = visible_main_row_indices(&mut state, cursor, 30, 0);
+        assert_eq!(state.grid.main_rows(), 30, "the body grows to the viewport");
+        assert_eq!(rows, (0..30).map(|r| hr + r).collect::<Vec<usize>>());
+        // A cursor deeper into the body scrolls the window with it.
+        let cursor = SheetCursor { row: hr + 20, col: MARGIN_COLS };
+        let (rows, start) = visible_main_row_indices(&mut state, cursor, 10, 0);
+        assert!(rows.contains(&(hr + 20)));
+        assert!(start + 10 > 20, "the window must follow the cursor (start={start})");
+    }
+
+    /// `visible_row_indices` must build a list bounded by the rows that
+    /// exist, whatever `dim` it is asked for.
+    ///
+    /// Regression (wasm): a grid click calls `cursor_display_row_index`,
+    /// which used to ask for the whole list with `dim = usize::MAX`. In the
+    /// no-footer-content branch -- a fresh sheet -- the blank-footer fill
+    /// ran `dim` times and pushed `usize::MAX` rows, so the vector aborted
+    /// the module with `capacity_overflow` ("unreachable") on the first
+    /// click. The footer band is `FOOTER_ROWS` rows, so the list cannot be
+    /// longer than `HEADER_ROWS + main_rows + FOOTER_ROWS`; anything beyond
+    /// that is invented rows, and the time spent making them is what turned
+    /// a click into a multi-second hang before the abort.
+    #[test]
+    fn visible_row_indices_stays_bounded_for_any_dim() {
+        let hr = HEADER_ROWS;
+        let mr = 3;
+        // A blank sheet (no footer content) and one with footer content:
+        // the blank footer fill and the forward fill are separate branches.
+        for with_footer_content in [false, true] {
+            let mut state = SheetState::new(mr, 3);
+            if with_footer_content {
+                state.grid.set(
+                    &crate::grid::CellAddr::Footer {
+                        row: 0,
+                        col: crate::grid::ColumnAddr::Left(MARGIN_COLS - 1),
+                    },
+                    "TOTAL".into(),
+                );
+            }
+            let bound = hr + mr + FOOTER_ROWS;
+            for &row in &[hr - 1, hr, hr + mr - 1, hr + mr, hr + mr + FOOTER_ROWS - 1] {
+                let cursor = SheetCursor { row, col: MARGIN_COLS };
+                let (list, _) = visible_row_indices(&state, cursor, usize::MAX, 0);
+                assert!(
+                    list.len() <= bound,
+                    "row {row} (footer content: {with_footer_content}): \
+                     {} rows returned, more than the {bound} that exist",
+                    list.len()
+                );
+            }
+        }
+    }
+
+    /// `cursor_display_row_index` must locate the cursor in the list without
+    /// unbounded work, and must do it for a click on the footer band too.
+    ///
+    /// The sheet's bands are ~1e9 rows each, so "ask for every row" is only
+    /// affordable if the helper names the few rows a window can return: the
+    /// whole call here is a handful of rows, where the unbounded version took
+    /// ~30s per click even before it aborted.
+    #[test]
+    fn cursor_display_row_index_is_bounded_on_a_blank_sheet() {
+        let hr = HEADER_ROWS;
+        let mr = 3;
+        let state = SheetState::new(mr, 3);
+        for &row in &[hr - 1, hr, hr + mr - 1, hr + mr] {
+            let cursor = SheetCursor { row, col: MARGIN_COLS };
+            // Bound the allocation directly rather than the clock: a debug
+            // build can push a lot before a second passes.
+            let (list, _) = visible_row_indices(
+                &state,
+                cursor,
+                HEADER_ROWS + mr + DEFAULT_VIEWPORT_ROWS,
+                0,
+            );
+            assert!(
+                list.len() <= hr + mr + DEFAULT_VIEWPORT_ROWS,
+                "row {row}: {} rows in the whole-list request",
+                list.len()
+            );
+            let idx = cursor_display_row_index(&state, cursor);
+            assert!(
+                list.iter().position(|&r| r == row) == Some(idx),
+                "row {row}: cursor_display_row_index says {idx}"
+            );
+        }
+    }
+
+    /// `cursor_display_row_index` must report where the cursor actually sits
+    /// in the list `visible_row_indices` builds.
+    ///
+    /// That index is what `centre_on_cursor` turns into a viewport anchor on
+    /// every click, so an index that is too small scrolls the sheet *up* by
+    /// the difference: the bands slide under the pointer while the handler
+    /// keeps resolving the band number it was clicked at. On a fresh sheet,
+    /// whose only header row is the cursor row, that made each click select a
+    /// row one band above the one under the pointer -- and repaint the cells
+    /// around it with the wrong shade.
+    ///
+    /// The disagreement is in the header band: there `visible_row_indices`
+    /// prepends a cursor window (`window = 5`) to the header rows, so the
+    /// cursor's index is not its position among the *content* header rows.
+    #[test]
+    fn cursor_display_row_index_matches_the_display_list_in_every_band() {
+        let hr = HEADER_ROWS;
+        let mut state = SheetState::new(3, 3);
+        // One header row and one footer row with content, like the seeded
+        // blank's aggregate keys.
+        state.grid.set(
+            &crate::grid::CellAddr::Header {
+                row: (hr - 1) as u32,
+                col: crate::grid::ColumnAddr::Right(0),
+            },
+            "TOTAL".into(),
+        );
+        state.grid.set(
+            &crate::grid::CellAddr::Footer {
+                row: 0,
+                col: crate::grid::ColumnAddr::Left(MARGIN_COLS - 1),
+            },
+            "TOTAL".into(),
+        );
+        let dim = 30;
+        for &row in &[hr - 3, hr - 2, hr - 1, hr, hr + 1, hr + 2, hr + 3] {
+            let cursor = SheetCursor { row, col: MARGIN_COLS };
+            let (list, _) = visible_row_indices(&state, cursor, dim, 0);
+            let actual = list
+                .iter()
+                .position(|&r| r == row)
+                .unwrap_or_else(|| panic!("row {row} is not in the display list"));
+            assert_eq!(
+                cursor_display_row_index(&state, cursor),
+                actual,
+                "cursor row {row} sits at index {actual} in {list:?}, but \
+                 cursor_display_row_index reports {}",
+                cursor_display_row_index(&state, cursor),
+            );
+        }
+    }
 
     #[test]
     fn hyperlink_target_accepts_known_schemes() {

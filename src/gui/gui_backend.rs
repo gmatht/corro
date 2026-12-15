@@ -994,6 +994,7 @@ fn render_to(
             // The same address `fill_cells` stored this cell under.
             let cell_addr = render::cell_addr_for_coords(logical_row, hr, mr, c, lm, mc);
             let raw_text = model.cells.get(&key).map(|s| s.as_str()).unwrap_or("");
+
             // The model stores the style bit; painting needs the enum (the
             // inverse of the conversion `render::GridSink` applies on write).
             let style = CellDisplayStyle::from_style_bits(
@@ -1452,9 +1453,12 @@ fn displayed_rows(state: &GuiState) -> Vec<usize> {
     // Only the window is needed here; the start offset is for callers that
     // aim the viewport (see `centre_on_cursor`, which computes it itself).
     let (display, _) = {
-        let app = state.app_ref();
-        let sheet = app.core.workbook.active_sheet();
-        ui_core::visible_row_indices(sheet, app.core.cursor, state.data_rows.get(), prev)
+        let app = state.app_mut();
+        let sheet = app.core.workbook.active_sheet_mut();
+        // The body, not the terminal's window: that one pads a window with
+        // rows from the 999_999_999-row header band *above* the cursor, which
+        // pushes a one-row body off screen (see `visible_main_row_indices`).
+        ui_core::visible_main_row_indices(sheet, app.core.cursor, state.data_rows.get(), prev)
     };
 
     let (pinned, _) = pinned_sets(state);
@@ -1463,11 +1467,14 @@ fn displayed_rows(state: &GuiState) -> Vec<usize> {
 
 /// Display columns with pins merged in (frozen first). See [`displayed_rows`].
 fn displayed_cols(state: &GuiState) -> Vec<usize> {
-    let prev = state.viewport_anchor.get().map(|(_, c)| c).unwrap_or(0);
-    let (col_ixs, _) = {
-        let app = state.app_ref();
-        let sheet = app.core.workbook.active_sheet();
-        ui_core::visible_col_indices(sheet, app.core.cursor, state.data_cols.get(), prev)
+    // The body, not a terminal-style window: the left margin is 702 columns
+    // wide, so a `dim`-sized window of it is almost all margin and the sheet
+    // shows a sliver of body (see `ui_core::visible_main_col_indices`).
+    let prev_col = state.viewport_anchor.get().map(|(_, c)| c).unwrap_or(0);
+    let col_ixs = {
+        let app = state.app_mut();
+        let cols = state.data_cols.get().max(1);
+        ui_core::visible_main_col_indices(app.core.workbook.active_sheet_mut(), cols, prev_col)
     };
     let (_, pinned) = pinned_sets(state);
     union_pinned(&col_ixs, &pinned)
@@ -1676,6 +1683,7 @@ fn render_grid(dc: &mut dyn DrawContext, state: &GuiState, w: i32, h: i32) {
     let cursor_col = state.last_col.get();
     let display_rows: Vec<usize> = displayed_rows(state);
     let col_ixs: Vec<usize> = displayed_cols(state);
+
     // Publish this frame's layout for the pointer test. It is what the frame
     // drew, so a click measured against it is measured against the picture.
     *state.displayed.borrow_mut() = Some((display_rows.clone(), col_ixs.clone()));
@@ -2871,25 +2879,37 @@ fn handle_delete(state: &GuiState) {
 }
 
 fn recompute_viewport(state: &GuiState) {
-    let app = state.app_ref();
+    let app = state.app_mut();
     let hr = HEADER_ROWS;
     let cursor_row = state.last_row.get();
     let cursor_col = state.last_col.get();
-    let sheet = app.core.workbook.active_sheet();
     // Use the same anchor the renderer uses. Computing with `prev_start = 0`
     // here disagreed with `displayed_rows`/`displayed_cols` whenever an anchor
     // was set: the zero-anchored window need not contain the cursor, so this
     // "corrected" the cursor on the next frame and undid the centring a click
     // had just performed.
-    let (prev_r, prev_c) = state.viewport_anchor.get().unwrap_or((0, 0));
+    let (prev_r, _prev_c) = state.viewport_anchor.get().unwrap_or((0, 0));
     // One row past what the viewport holds. The scroll container can be a few
     // pixels taller than `rows * row_h()` -- a browser lays a canvas out at
     // fractional device pixels (a 612.5px CSS box becomes a 612px backing
     // store), and the frame is then painted into a surface whose last few
     // pixels would otherwise be paper. An extra row is one `visible_*` entry
     // the renderer clips anyway; a clipped edge is permanent.
-    let (display_rows, _) = ui_core::visible_row_indices(sheet, app.core.cursor, state.data_rows.get() + 1, prev_r);
-    let (col_ixs, _) = ui_core::visible_col_indices(sheet, app.core.cursor, state.data_cols.get() + 1, prev_c);
+    let (display_rows, _) = ui_core::visible_main_row_indices(
+        app.core.workbook.active_sheet_mut(),
+        app.core.cursor,
+        state.data_rows.get() + 1,
+        prev_r,
+    );
+    // Same columns the renderer displays (`displayed_cols`): the body, from
+    // its first main column. A terminal-style window over the 702-wide left
+    // margin would leave the cursor "outside" it and scroll the sheet to a
+    // margin nobody is looking at.
+    let col_ixs = ui_core::visible_main_col_indices(
+        app.core.workbook.active_sheet_mut(),
+        state.data_cols.get().max(1),
+        _prev_c,
+    );
     if !display_rows.contains(&cursor_row) || !col_ixs.contains(&cursor_col) {
         let new_row = if cursor_row > display_rows.last().copied().unwrap_or(hr) {
             display_rows.first().copied().unwrap_or(hr)
@@ -3091,10 +3111,44 @@ fn maintain_extent(state: &GuiState, allow_shrink: bool) {
     // large screen; on a touch device the body should fill what the user can
     // actually see. Growth only, and capped by the viewport, so it cannot run
     // away or shrink a stored extent.
-    #[cfg(any(target_os = "android", target_os = "ios", target_os = "macos", test))]
+    // A desktop GUI needs the body sized to the viewport for the same reason
+    // a phone does: the margin bands are ~1e9 rows, so a minimal 2x2 body is
+    // two paintable rows over a screen of grey margin -- nothing to type into.
+    // The browser shows exactly this sheet, so the same rule applies there.
+    #[cfg(any(
+        target_os = "android",
+        target_os = "ios",
+        target_os = "macos",
+        target_arch = "wasm32",
+        test
+    ))]
     {
-        let visible_rows = state.data_rows.get().max(1);
-        let visible_cols = state.data_cols.get().max(1);
+        // Before the first frame nothing has sized the viewport yet, and a
+        // body grown to the zero would pin a 2x2 sheet: fall back to what the
+        // canvas is laid out as. `maintain_extent` runs again once the draw
+        // callback has measured it.
+        let (w, h) = {
+            let (w, h) = state.canvas_size.get();
+            if w > 0 && h > 0 {
+                (w, h)
+            } else {
+                let (cw, ch) = state.canvas.measure();
+                (cw as i32, ch as i32)
+            }
+        };
+        // A canvas only a few pixels in size (a page that has not been laid
+        // out yet) must not decide the body's size.
+        let visible_rows = if h >= 3 * row_h() as i32 {
+            rows_to_fill_px(h)
+        } else {
+            state.data_rows.get().max(1)
+        };
+        // Roughly what fits: a body column is about 5 characters wide.
+        let visible_cols = if w >= 3 * char_w() as i32 {
+            ((w - row_label_w() as i32).max(0) as f64 / (5.0 * char_w())).ceil() as usize
+        } else {
+            state.data_cols.get().max(1)
+        };
         // The viewport spends a column on the left margin border and one on
         // the right, so a body sized to exactly `visible_cols` still leaves
         // the far edge showing margin grey — on a phone an empty sheet then
@@ -6175,7 +6229,7 @@ unsafe fn probe95(hwnd: *mut std::os::raw::c_void, tag: [u8; 5]) {
 /// viewport sizing, grid, dropdown, chrome -- without a window. `w`/`h` are
 /// the surface being painted.
 fn paint_canvas(dc: &mut dyn DrawContext, shared_draw: &Rc<GuiState>, w: i32, h: i32) {
-        eprintln!("DRAW_CALLBACK called: w={} h={}", w, h);
+        // (diagnostic removed)
         // TEMPORARY ReactOS diagnosis: prove the grid renderer actually runs
         // (and how many times) instead of inferring it from a blank window.
         #[cfg(all(target_family = "rust9x", target_env = "msvc"))]
@@ -6201,6 +6255,9 @@ fn paint_canvas(dc: &mut dyn DrawContext, shared_draw: &Rc<GuiState>, w: i32, h:
         // painted a grid that stopped short of the new surface.
         {
             let app = shared_draw.app_ref();
+            // The body is not sized in columns any more -- every main column
+            // is displayed (see `displayed_cols`) -- but the cell list still
+            // needs a width allowance for its spill logic.
             shared_draw.data_cols.set(cols_to_fill_px(
                 app,
                 app.core.cursor,
