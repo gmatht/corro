@@ -1536,21 +1536,23 @@ pub fn rendered_width_for_column(grid: &Grid, global_col: usize) -> Option<usize
 
 // ── Viewport functions (shared by ratatui and pancurses backends) ─────────
 
-/// The main (body) columns to display, starting at the body origin.
+/// The main (body) columns to display, the closing margin, and -- when the
+/// cursor is in the left margin -- that margin.
 ///
 /// The body is `MARGIN_COLS .. MARGIN_COLS + main_cols` and the right margin
-/// follows it. The GUI sizes its viewport in pixels, so it wants the body from
-/// its first column to the width it shows, then the right margin -- not
-/// `visible_col_indices`' terminal window, whose 702-wide left margin can take
-/// the whole list and leave a single body column on screen.
+/// follows it. The GUI lays the sheet out in order from the body's first
+/// column, sized in pixels -- not in the terminal's `visible_col_indices`,
+/// whose 702-wide left margin can take the whole window.
 ///
-/// One column list, two widths: "how many columns exist" (the extent) and
-/// "how many fit" (the viewport). Both are grown here, and the body is shown
-/// from `prev_start`; the window is scrolled by the caller.
+/// The left margin (`[A`, `[B`, ...) sits directly before the body, so it is
+/// shown only when the cursor is in it: a sheet that always reserved 702
+/// columns for it would never show any data. With the cursor there, one
+/// column of it is displayed so the cell being selected is visible.
 pub fn visible_main_col_indices(
     state: &mut SheetState,
     extent_cols: usize,
     viewport_cols: usize,
+    cursor: SheetCursor,
     prev_start: usize,
 ) -> Vec<usize> {
     let lm = MARGIN_COLS;
@@ -1567,6 +1569,28 @@ pub fn visible_main_col_indices(
     let mut out: Vec<usize> = (start..end).map(|c| lm + c).collect();
     // Whatever width the viewport has left is the right margin.
     out.extend((0..viewport_cols.saturating_sub(out.len())).map(|i| lm + mc + i));
+    // The left margin belongs on screen only while the cursor is in it: it is
+    // 702 columns wide, so reserving it always would hide the data. Show the
+    // cursor's column of it plus whatever still fits: one column for the
+    // cursor, then as many of its neighbours to the right as the window has
+    // room for after giving the body back the rest.
+    if cursor.col < lm {
+        // One column of the margin (the cursor's) at least, and no more of the
+        // margin than the body can give up while keeping one body column.
+        let room = viewport_cols.saturating_sub(1).max(1);
+        let lo = lm.saturating_sub(room).min(cursor.col);
+        let left: Vec<usize> = (lo..lm).collect();
+        let shown = left.len();
+        // Keep the left margin's columns and drop the same number from the
+        // end of the body list, so the total stays within the viewport.
+        // One displayed margin column replaces one body column: the body
+        // list loses exactly what the margin adds.
+        let keep_body = out.len().saturating_sub(shown).max(1);
+        out.truncate(keep_body);
+        let mut left = left;
+        left.extend(out.drain(..));
+        out = left;
+    }
     out
 }
 
@@ -2533,14 +2557,14 @@ mod tests {
     fn visible_main_cols_is_the_body_then_the_right_margin() {
         let mut st = SheetState::new(1, 1);
         // The extent grows to what is displayed...
-        let cols = visible_main_col_indices(&mut st, 30, 30, 0);
+        let cols = visible_main_col_indices(&mut st, 30, 30, SheetCursor { row: HEADER_ROWS, col: MARGIN_COLS }, 0);
         assert_eq!(st.grid.main_cols(), 30, "the body grows to the extent");
         assert_eq!(cols.len(), 30);
         assert_eq!(cols[0], MARGIN_COLS);
         assert_eq!(cols[29], MARGIN_COLS + 29);
         // ...and the viewport never outruns it: a body wider than the
         // viewport shows a window of it, scrolled by `prev_start`.
-        let scrolled = visible_main_col_indices(&mut st, 30, 10, 5);
+        let scrolled = visible_main_col_indices(&mut st, 30, 10, SheetCursor { row: HEADER_ROWS, col: MARGIN_COLS }, 5);
         assert_eq!(
             scrolled,
             (MARGIN_COLS + 5..MARGIN_COLS + 15).collect::<Vec<_>>()
@@ -2548,9 +2572,32 @@ mod tests {
         // A body narrower than the requested extent is followed by the
         // right margin (the extent is always at least what is displayed).
         let mut narrow = SheetState::new(1, 2);
-        let cols = visible_main_col_indices(&mut narrow, 6, 6, 0);
+        let cols = visible_main_col_indices(&mut narrow, 6, 6, SheetCursor { row: HEADER_ROWS, col: MARGIN_COLS }, 0);
         assert_eq!(&cols[..2], &(MARGIN_COLS..MARGIN_COLS + 2).collect::<Vec<_>>()[..]);
         assert_eq!(cols[2], MARGIN_COLS + 2, "the right margin follows the body");
+    }
+
+    /// With the cursor in the left margin, the margin is on screen -- the
+    /// cell the user has selected must be visible, and the body yields room
+    /// for it.
+    ///
+    /// Regression (wasm): moving left from A1 set the cell label to `[A1`
+    /// while the grid stayed on the body, so nothing showed where the cursor
+    /// had gone.
+    #[test]
+    fn visible_main_cols_shows_the_left_margin_when_the_cursor_is_in_it() {
+        let mut st = SheetState::new(1, 40);
+        let cursor = SheetCursor { row: HEADER_ROWS, col: MARGIN_COLS - 1 };
+        let cols = visible_main_col_indices(&mut st, 40, 20, cursor, 0);
+        assert!(
+            cols.contains(&(MARGIN_COLS - 1)),
+            "the cursor's margin column must be shown, got {cols:?}"
+        );
+        assert_eq!(cols.len(), 20, "the window stays viewport-sized");
+        assert!(
+            cols.windows(2).all(|w| w[0] + 1 == w[1]),
+            "the columns must stay contiguous, got {cols:?}"
+        );
     }
 
     /// The GUI's row list is the body window, then the footer band -- not the
