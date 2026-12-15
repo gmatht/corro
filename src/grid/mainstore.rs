@@ -230,7 +230,7 @@ impl TextArena {
 /// Sparse, compact storage for main cells.
 #[derive(Clone, Debug, Default)]
 pub struct MainStore {
-    bands: BTreeMap<u32, Band>,
+    bands: Bands,
     len: usize,
     words: Store<u64>,
     tags: Store<[u8; 8]>,
@@ -243,6 +243,83 @@ pub struct MainStore {
 struct Band {
     cols: BTreeMap<u32, Chunk>,
 }
+
+const BAND_PAGE: u32 = 256;
+
+/// Row-band directory: a paged array indexed directly by band number.
+///
+/// A cell insert needs its band on every call. A BTreeMap lookup there walks
+/// several nodes and linearly scans their keys, which costs the most on a
+/// 32-bit target where pointer-index addressing takes extra instructions.
+/// Pages are allocated only when a band is used, so high sparse rows do not
+/// allocate the whole range. Iteration visits bands in numeric order, like
+/// the sorted map it replaces.
+#[derive(Clone, Debug, Default)]
+struct Bands {
+    pages: Vec<Option<Box<[Band; BAND_PAGE as usize]>>>,
+}
+
+impl Bands {
+    #[inline]
+    fn split_index(i: u32) -> (usize, usize) {
+        (
+            (i / BAND_PAGE) as usize,
+            (i % BAND_PAGE) as usize,
+        )
+    }
+
+    fn len(&self) -> usize {
+        self.iter().count()
+    }
+
+    #[inline]
+    fn get(&self, i: u32) -> Option<&Band> {
+        let (page_i, slot_i) = Self::split_index(i);
+        let page = self.pages.get(page_i)?.as_ref()?;
+        let band = &page[slot_i];
+        (!band.cols.is_empty()).then_some(band)
+    }
+
+    #[inline]
+    fn get_mut(&mut self, i: u32) -> Option<&mut Band> {
+        let (page_i, slot_i) = Self::split_index(i);
+        let page = self.pages.get_mut(page_i)?.as_mut()?;
+        let band = &mut page[slot_i];
+        (!band.cols.is_empty()).then_some(band)
+    }
+
+    #[inline]
+    fn get_or_insert(&mut self, i: u32) -> &mut Band {
+        let (page_i, slot_i) = Self::split_index(i);
+        if self.pages.len() <= page_i {
+            self.pages.resize_with(page_i + 1, || None);
+        }
+        let page = self.pages[page_i]
+            .get_or_insert_with(|| Box::new(std::array::from_fn(|_| Band::default())));
+        &mut page[slot_i]
+    }
+
+    fn remove(&mut self, i: u32) {
+        let (page_i, slot_i) = Self::split_index(i);
+        if let Some(Some(page)) = self.pages.get_mut(page_i) {
+            page[slot_i] = Band::default();
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (u32, &Band)> {
+        self.pages.iter().enumerate().flat_map(|(page_i, page)| {
+            page.iter().flat_map(move |page| {
+                page.iter()
+                    .enumerate()
+                    .filter(|(_, band)| !band.cols.is_empty())
+                    .map(move |(slot_i, band)| {
+                        ((page_i * BAND_PAGE as usize + slot_i) as u32, band)
+                    })
+            })
+        })
+    }
+}
+
 
 /// Where a logical `(row, col)` lives: row band, column chunk, chunk index.
 #[inline]
@@ -304,10 +381,40 @@ fn dense_write(
     let i = idx as usize;
     let wi = (block as usize * CHUNK_CELLS + i) as u32;
     let ti = (block as usize * (CHUNK_CELLS / 8) + i / 8) as u32;
-    let mut slot = tags.get(ti).unwrap_or([0; 8]);
-    slot[i % 8] = tag;
-    tags.set(ti, slot);
+    tags.update(ti, |mut slot| {
+        slot[i % 8] = tag;
+        slot
+    });
     words.set(wi, word);
+}
+
+/// Read the old dense cell and write the new one with one update per store.
+/// This avoids repeating the slot address and bounds work of a read, a tag
+/// read, a tag write and a word write.
+#[inline]
+fn dense_swap(
+    words: &mut Store<u64>,
+    tags: &mut Store<[u8; 8]>,
+    block: u32,
+    idx: u16,
+    tag: u8,
+    word: u64,
+) -> (u8, u64) {
+    let i = idx as usize;
+    let wi = (block as usize * CHUNK_CELLS + i) as u32;
+    let ti = (block as usize * (CHUNK_CELLS / 8) + i / 8) as u32;
+    let mut old_tag = TAG_EMPTY;
+    tags.update(ti, |mut slot| {
+        old_tag = slot[i % 8];
+        slot[i % 8] = tag;
+        slot
+    });
+    let mut old_word = 0;
+    words.update(wi, |slot| {
+        old_word = slot;
+        word
+    });
+    (old_tag, old_word)
 }
 
 /// Reserve the next dense block: 2048 words and 256 tag words (8 tags each).
@@ -398,7 +505,7 @@ impl MainStore {
     pub fn approx_bytes(&self) -> usize {
         let mut bytes = self.words.len() * 8 + self.tags.len() * 8;
         let mut chunks = 0usize;
-        for band in self.bands.values() {
+        for (_, band) in self.bands.iter() {
             for chunk in band.cols.values() {
                 chunks += 1;
                 if let Chunk::Small(v) = chunk {
@@ -414,7 +521,7 @@ impl MainStore {
     /// Read one cell.
     pub fn get(&self, row: u32, col: u32) -> Option<CellStr> {
         let (band_i, col_chunk, idx) = split(row, col);
-        let chunk = self.bands.get(&band_i)?.cols.get(&col_chunk)?;
+        let chunk = self.bands.get(band_i)?.cols.get(&col_chunk)?;
         let (tag, word) = read_cell(chunk, &self.words, &self.tags, idx);
         decode(&self.arena, &self.escapes, tag, word)
     }
@@ -441,21 +548,39 @@ impl MainStore {
                 ref escapes,
                 ..
             } = *self;
-            let band = bands.entry(band_i).or_default();
+            let band = bands.get_or_insert(band_i);
             let chunk = band
                 .cols
                 .entry(col_chunk)
                 .or_insert_with(|| Chunk::Small(Vec::new()));
-            let (otag, oword) = read_cell(chunk, words, tags, idx);
-            old = decode(arena, escapes, otag, oword).map(|c| c.to_string());
-            let cell_was_empty = old.is_none();
+            let cell_was_empty;
             match chunk {
-                Chunk::Small(v) => small_set(v, idx, tag, word),
+                Chunk::Small(v) => {
+                    if v.last().map_or(true, |c| c.idx < idx) {
+                        // Row-major imports append in increasing chunk order;
+                        // skip the binary search and the middle move.
+                        old = None;
+                        cell_was_empty = true;
+                        if tag != TAG_EMPTY {
+                            v.push(SmallCell { idx, tag, word });
+                        }
+                    } else {
+                        let (otag, oword) = match v.binary_search_by_key(&idx, |c| c.idx) {
+                            Ok(i) => (v[i].tag, v[i].word),
+                            Err(_) => (TAG_EMPTY, 0),
+                        };
+                        old = decode(arena, escapes, otag, oword).map(|c| c.to_string());
+                        cell_was_empty = old.is_none();
+                        small_set(v, idx, tag, word);
+                    }
+                }
                 Chunk::Dense { block, used } => {
+                    let (otag, oword) = dense_swap(words, tags, *block, idx, tag, word);
+                    old = decode(arena, escapes, otag, oword).map(|c| c.to_string());
+                    cell_was_empty = old.is_none();
                     if cell_was_empty {
                         *used += 1;
                     }
-                    dense_write(words, tags, *block, idx, tag, word);
                 }
             }
             // Promote a chunk that is more than half full.
@@ -500,7 +625,7 @@ impl MainStore {
                 ref mut escapes,
                 ..
             } = *self;
-            let band = bands.get_mut(&band_i)?;
+            let band = bands.get_mut(band_i)?;
             let chunk = band.cols.get_mut(&col_chunk)?;
             let (tag, word) = read_cell(chunk, words, tags, idx);
             if tag == TAG_EMPTY {
@@ -537,7 +662,7 @@ impl MainStore {
                     free.push(block);
                 }
                 if band.cols.is_empty() {
-                    bands.remove(&band_i);
+                    bands.remove(band_i);
                 }
             }
         }
@@ -551,7 +676,7 @@ impl MainStore {
     pub fn row_has_cells(&self, row: u32) -> bool {
         let band_i = row / CHUNK_ROWS;
         let lr = (row % CHUNK_ROWS) as u16 * CHUNK_COLS as u16;
-        let Some(band) = self.bands.get(&band_i) else {
+        let Some(band) = self.bands.get(band_i) else {
             return false;
         };
         band.cols.values().any(|chunk| match chunk {
@@ -568,7 +693,7 @@ impl MainStore {
     pub fn col_has_cells(&self, col: u32) -> bool {
         let col_chunk = col / CHUNK_COLS;
         let j = (col % CHUNK_COLS) as u16;
-        self.bands.values().any(|band| {
+        self.bands.iter().any(|(_, band)| {
             band.cols.get(&col_chunk).is_some_and(|chunk| match chunk {
                 Chunk::Small(v) => v.iter().any(|cell| cell.idx % CHUNK_COLS as u16 == j),
                 Chunk::Dense { block, .. } => (0..CHUNK_ROWS as u16).any(|lr| {
@@ -584,7 +709,7 @@ impl MainStore {
     /// that pass costs on P32L64, where each decode copies bytes out of a
     /// store above 4 GiB.
     pub fn for_each_addr(&self, f: &mut dyn FnMut(u32, u32)) {
-        for (&band_i, band) in &self.bands {
+        for (band_i, band) in self.bands.iter() {
             for lr in 0..CHUNK_ROWS as u16 {
                 for (&col_chunk, chunk) in &band.cols {
                     let base = lr * CHUNK_COLS as u16;
@@ -617,7 +742,7 @@ impl MainStore {
 
     /// Walk every stored cell in `(row, col)` order.
     pub fn for_each(&self, f: &mut dyn FnMut(u32, u32, &str)) {
-        for (&band_i, band) in &self.bands {
+        for (band_i, band) in self.bands.iter() {
             for lr in 0..CHUNK_ROWS as u16 {
                 for (&col_chunk, chunk) in &band.cols {
                     self.for_chunk_row(chunk, band_i, col_chunk, lr, f);
@@ -802,7 +927,7 @@ mod tests {
             assert_eq!(s.remove(r, 0), Some("x".into()));
         }
         assert!(s.is_empty());
-        assert!(s.bands.is_empty(), "empty chunks must be freed");
+        assert!(s.bands.iter().next().is_none(), "empty chunks must be freed");
         assert_eq!(s.remove(0, 0), None);
     }
 

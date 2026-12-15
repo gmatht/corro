@@ -1077,26 +1077,6 @@ fn strip_eol(line: &str) -> &str {
     }
 }
 
-/// Split a line on `delim` when it holds no quote, so every field is a slice
-/// of the line itself. `None` when a quote appears: only the owned parser
-/// below handles quoting, and its result is used unchanged.
-fn fields_ref(line: &str, delim: char) -> Option<Vec<&str>> {
-    if line.as_bytes().contains(&b'"') {
-        return None;
-    }
-    Some(line.split(delim).collect())
-}
-
-/// Insert a main row from borrowed fields: the store copies each value, so
-/// nothing is allocated per field.
-fn insert_main_row_borrowed(state: &mut SheetState, row: u32, fields: &[&str]) {
-    for (ci, val) in fields.iter().enumerate() {
-        if !val.is_empty() {
-            state.grid.set_main_cell(row, ci as u32, val);
-        }
-    }
-}
-
 fn insert_main_row(state: &mut SheetState, row: u32, fields: Vec<String>) {
     for (ci, val) in fields.into_iter().enumerate() {
         if !val.is_empty() {
@@ -1183,16 +1163,13 @@ fn import_delimited_reader<R: BufRead>(
             break;
         }
         let text = strip_eol(&line);
-        match fields_ref(text, delim) {
-            Some(fields) => {
-                max_cols = max_cols.max(fields.len());
-                insert_main_row_borrowed(state, data_rows, &fields);
-            }
-            None => {
-                let fields = fields_of(text, delim);
-                max_cols = max_cols.max(fields.len());
-                insert_main_row(state, data_rows, fields);
-            }
+        if delim != ',' || !text.contains('"') {
+            let fields = state.grid.set_main_row_unquoted(data_rows, text, delim);
+            max_cols = max_cols.max(fields);
+        } else {
+            let fields = fields_of(text, delim);
+            max_cols = max_cols.max(fields.len());
+            insert_main_row(state, data_rows, fields);
         }
         data_rows += 1;
     }

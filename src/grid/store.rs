@@ -215,6 +215,27 @@ impl<T: Slot> Store<T> {
         true
     }
 
+    /// Update one slot in place. False if `index >= self.len()`.
+    #[inline]
+    pub fn update(&mut self, index: u32, f: impl FnOnce(T) -> T) -> bool {
+        let i = index as usize;
+        if i >= self.len {
+            return false;
+        }
+        #[cfg(p32l64)]
+        {
+            let addr = self.slot_addr(i);
+            far_store(addr, f(T::from_word(far_load(addr))).to_word());
+        }
+        #[cfg(not(p32l64))]
+        {
+            let (region, off) = self.slot_loc(i);
+            let old = T::from_word(self.region_word(region, off));
+            self.region_set_word(region, off, f(old).to_word());
+        }
+        true
+    }
+
     /// The `(region, byte offset)` of slot `i`.
     #[inline]
     fn slot_loc(&self, i: usize) -> (usize, usize) {
@@ -223,42 +244,50 @@ impl<T: Slot> Store<T> {
 
     #[inline]
     fn read_slot(&self, i: usize) -> T {
-        let (region, off) = self.slot_loc(i);
-        T::from_word(self.region_word(region, off))
+        #[cfg(p32l64)]
+        {
+            T::from_word(far_load(self.slot_addr(i)))
+        }
+        #[cfg(not(p32l64))]
+        {
+            let (region, off) = self.slot_loc(i);
+            T::from_word(self.region_word(region, off))
+        }
     }
 
     #[inline]
     fn write_slot(&self, i: usize, value: T) {
-        let (region, off) = self.slot_loc(i);
-        self.region_set_word(region, off, value.to_word());
-    }
-
-    /// P32L64: a slab store's base comes from the region number, so the
-    /// per-slot access needs no table lookup. A store without a slab (the
-    /// window was full or missing) reads the base it recorded instead.
-    #[cfg(p32l64)]
-    #[inline(always)]
-    fn region_base(&self, region: usize) -> u64 {
-        let slab = self.slab;
-        if slab != 0 {
-            slab + (region as u64) * REGION_BYTES as u64
-        } else {
-            self.regions[region].base
+        #[cfg(p32l64)]
+        {
+            far_store(self.slot_addr(i), value.to_word());
+        }
+        #[cfg(not(p32l64))]
+        {
+            let (region, off) = self.slot_loc(i);
+            self.region_set_word(region, off, value.to_word());
         }
     }
 
-    /// Read one word with its full 64-bit address in a register (the x32 ABI
-    /// keeps 64-bit registers), so one `mov` and no call.
+    /// P32L64: a slot in a slab is at `slab + i * 8`. A store without a slab
+    /// uses the region table; keep that path out of line so the slab path
+    /// stays short.
     #[cfg(p32l64)]
-    #[inline]
-    fn region_word(&self, region: usize, off: usize) -> u64 {
-        far_load(self.region_base(region) + off as u64)
+    #[inline(always)]
+    fn slot_addr(&self, i: usize) -> u64 {
+        let slab = self.slab;
+        if slab != 0 {
+            slab + (i as u64) * SLOT_BYTES as u64
+        } else {
+            self.slot_addr_fallback(i)
+        }
     }
 
     #[cfg(p32l64)]
-    #[inline]
-    fn region_set_word(&self, region: usize, off: usize, value: u64) {
-        far_store(self.region_base(region) + off as u64, value);
+    #[cold]
+    #[inline(never)]
+    fn slot_addr_fallback(&self, i: usize) -> u64 {
+        let (region, off) = self.slot_loc(i);
+        self.regions[region].base + off as u64
     }
 
     /// Map this store's next region.

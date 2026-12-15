@@ -1606,6 +1606,14 @@ pub fn main_column_label_from_header(grid: &Grid, main_col: usize) -> Option<Str
 /// True if the stored cell text is a spreadsheet formula (`=` prefix after trim). `==…`
 /// margin aggregate directives are not formulas here.
 pub fn is_formula(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if let Some(&first) = bytes.first() {
+        if first < 0x80 && first != b'=' && !first.is_ascii_whitespace() {
+            return false;
+        }
+    } else {
+        return false;
+    }
     let t = raw.trim_start();
     if t.starts_with("==") {
         return false;

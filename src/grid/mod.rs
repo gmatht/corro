@@ -267,6 +267,8 @@ pub trait GridImpl {
             value.to_string(),
         );
     }
+    /// Import one unquoted main row split on `delim`. Returns the field count.
+    fn set_main_row_unquoted(&mut self, r: u32, line: &str, delim: char) -> usize;
 
     // Layout / extent
     fn set_main_size(&mut self, main_rows: usize, main_cols: usize);
@@ -571,6 +573,12 @@ impl GridBox {
     /// uses this so a field of the line costs no allocation.
     pub fn set_main_cell(&mut self, r: u32, c: u32, value: &str) {
         self.inner.set_main_cell(r, c, value)
+    }
+
+    /// Import one unquoted main row split on `delim`. One dynamic call per row
+    /// keeps the per-cell path on the concrete grid and marks the row once.
+    pub fn set_main_row_unquoted(&mut self, r: u32, line: &str, delim: char) -> usize {
+        self.inner.set_main_row_unquoted(r, line, delim)
     }
 
     pub fn set_main_size(&mut self, r: usize, c: usize) {
@@ -927,6 +935,256 @@ struct SortCache {
     order: Vec<usize>,
 }
 
+const COUNT_DENSE_MAX: usize = 1024;
+const WIDTH_DENSE_MAX: usize = 1024;
+
+/// Occupancy counts for main columns, with direct dense slots for the low
+/// columns that row imports touch on every cell and a sparse map beyond that.
+#[derive(Clone, Debug, Default)]
+struct ColCounts {
+    dense: Vec<usize>,
+    sparse: BTreeMap<u32, usize>,
+}
+
+impl ColCounts {
+    #[inline]
+    fn inc(&mut self, c: u32) {
+        let i = c as usize;
+        if i < COUNT_DENSE_MAX {
+            if self.dense.len() <= i {
+                self.dense.resize(i + 1, 0);
+            }
+            self.dense[i] += 1;
+        } else {
+            *self.sparse.entry(c).or_insert(0) += 1;
+        }
+    }
+
+    #[inline]
+    fn dec(&mut self, c: u32) {
+        let i = c as usize;
+        if i < COUNT_DENSE_MAX {
+            if let Some(v) = self.dense.get_mut(i) {
+                if *v != 0 {
+                    *v -= 1;
+                }
+            }
+        } else if let Some(v) = self.sparse.get_mut(&c) {
+            *v -= 1;
+            if *v == 0 {
+                self.sparse.remove(&c);
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.dense.clear();
+        self.sparse.clear();
+    }
+
+    fn contains_key(&self, c: &u32) -> bool {
+        let i = *c as usize;
+        if i < COUNT_DENSE_MAX {
+            self.dense.get(i).copied().unwrap_or(0) != 0
+        } else {
+            self.sparse.contains_key(c)
+        }
+    }
+
+    fn max_key(&self) -> Option<u32> {
+        if let Some((&c, _)) = self.sparse.last_key_value() {
+            Some(c)
+        } else {
+            self.dense
+                .iter()
+                .rposition(|&v| v != 0)
+                .map(|i| i as u32)
+        }
+    }
+
+    fn insert(&mut self, c: u32, cnt: usize) {
+        if cnt == 0 {
+            return;
+        }
+        let i = c as usize;
+        if i < COUNT_DENSE_MAX {
+            if self.dense.len() <= i {
+                self.dense.resize(i + 1, 0);
+            }
+            self.dense[i] = cnt;
+        } else {
+            self.sparse.insert(c, cnt);
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (u32, usize)> + '_ {
+        self.dense
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| **v != 0)
+            .map(|(i, v)| (i as u32, *v))
+            .chain(self.sparse.iter().map(|(&c, &v)| (c, v)))
+    }
+
+    #[allow(dead_code)]
+    fn total(&self) -> usize {
+        self.dense.iter().sum::<usize>() + self.sparse.values().sum::<usize>()
+    }
+}
+
+/// Width counts for one column: one common width stays inline, and a sorted
+/// width map takes over when the column holds values of more than one width.
+#[derive(Clone, Debug, Default)]
+struct WidthCounts {
+    single: Option<(usize, usize)>,
+    many: BTreeMap<usize, usize>,
+}
+
+impl WidthCounts {
+    #[inline]
+    fn add(&mut self, w: usize, cnt: usize) {
+        if self.many.is_empty() {
+            match self.single {
+                None => self.single = Some((w, cnt)),
+                Some((sw, sc)) if sw == w => self.single = Some((sw, sc + cnt)),
+                Some((sw, sc)) => {
+                    let mut many = BTreeMap::new();
+                    many.insert(sw, sc);
+                    many.insert(w, cnt);
+                    self.many = many;
+                    self.single = None;
+                }
+            }
+        } else {
+            *self.many.entry(w).or_insert(0) += cnt;
+        }
+    }
+
+    #[inline]
+    fn inc(&mut self, w: usize) {
+        self.add(w, 1);
+    }
+
+    #[inline]
+    fn dec(&mut self, w: usize) {
+        if self.many.is_empty() {
+            if let Some((sw, sc)) = self.single {
+                if sw == w {
+                    self.single = if sc <= 1 { None } else { Some((sw, sc - 1)) };
+                }
+            }
+        } else if let Some(v) = self.many.get_mut(&w) {
+            *v -= 1;
+            if *v == 0 {
+                self.many.remove(&w);
+                if self.many.len() == 1 {
+                    let (&sw, &sc) = self.many.iter().next().unwrap();
+                    self.many.clear();
+                    self.single = Some((sw, sc));
+                }
+            }
+        }
+    }
+
+    fn max_width(&self) -> Option<usize> {
+        if self.many.is_empty() {
+            self.single.map(|(w, _)| w)
+        } else {
+            self.many.last_key_value().map(|(&w, _)| w)
+        }
+    }
+
+    fn iter_widths(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.single
+            .into_iter()
+            .chain(self.many.iter().map(|(&w, &c)| (w, c)))
+    }
+
+    fn total(&self) -> usize {
+        self.single.map_or(0, |(_, c)| c) + self.many.values().sum::<usize>()
+    }
+}
+
+/// Content-width buckets keyed by (global column, width), with a direct dense
+/// column table for the columns that every imported cell touches.
+#[derive(Clone, Debug, Default)]
+struct WidthIndex {
+    dense: Vec<WidthCounts>,
+    sparse: BTreeMap<(usize, usize), usize>,
+}
+
+impl WidthIndex {
+    #[inline]
+    fn inc(&mut self, col: usize, w: usize) {
+        if col < WIDTH_DENSE_MAX {
+            if self.dense.len() <= col {
+                self.dense.resize_with(col + 1, WidthCounts::default);
+            }
+            self.dense[col].inc(w);
+        } else {
+            *self.sparse.entry((col, w)).or_insert(0) += 1;
+        }
+    }
+
+    #[inline]
+    fn dec(&mut self, col: usize, w: usize) {
+        if col < WIDTH_DENSE_MAX {
+            if let Some(c) = self.dense.get_mut(col) {
+                c.dec(w);
+            }
+        } else if let Some(v) = self.sparse.get_mut(&(col, w)) {
+            *v -= 1;
+            if *v == 0 {
+                self.sparse.remove(&(col, w));
+            }
+        }
+    }
+
+    fn add(&mut self, col: usize, w: usize, cnt: usize) {
+        if col < WIDTH_DENSE_MAX {
+            if self.dense.len() <= col {
+                self.dense.resize_with(col + 1, WidthCounts::default);
+            }
+            self.dense[col].add(w, cnt);
+        } else {
+            *self.sparse.entry((col, w)).or_insert(0) += cnt;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.dense.clear();
+        self.sparse.clear();
+    }
+
+    fn max_width(&self, col: usize) -> Option<usize> {
+        if col < WIDTH_DENSE_MAX {
+            self.dense.get(col).and_then(WidthCounts::max_width)
+        } else {
+            self.sparse
+                .range((col, 0)..=(col, usize::MAX))
+                .next_back()
+                .map(|(&(_col, w), _)| w)
+        }
+    }
+
+    fn for_each(&self, mut f: impl FnMut(usize, usize, usize)) {
+        for (col, counts) in self.dense.iter().enumerate() {
+            for (w, cnt) in counts.iter_widths() {
+                f(col, w, cnt);
+            }
+        }
+        for (&(col, w), &cnt) in &self.sparse {
+            f(col, w, cnt);
+        }
+    }
+
+    #[allow(dead_code)]
+    fn total(&self) -> usize {
+        self.dense.iter().map(WidthCounts::total).sum::<usize>()
+            + self.sparse.values().sum::<usize>()
+    }
+}
+
 /// Full sheet with sparse storage for each editable region.
 ///
 /// In addition to the primary cell maps, `Grid` maintains derived,
@@ -976,7 +1234,7 @@ pub struct Grid {
     min_extent_main_cols: u32,
     // --- Derived occupancy index (counts of stored cells; spills excluded) ---
     main_row_counts: MainRows,
-    main_col_counts: BTreeMap<u32, usize>,
+    main_col_counts: ColCounts,
     left_row_counts: BTreeMap<u32, usize>,
     left_col_counts: BTreeMap<usize, usize>,
     right_row_counts: BTreeMap<u32, usize>,
@@ -1001,12 +1259,16 @@ pub struct Grid {
     /// bucket header the drop glue misread, so a preview clone of the grid
     /// crashed when it was dropped. One flat map keeps the same information
     /// and clones like every other map here.
-    col_content_widths: BTreeMap<(usize, usize), usize>,
+    col_content_widths: WidthIndex,
     // --- Batched auto-fit deferral ---
     /// Nesting depth of auto-fit suspension (see `suspend_auto_fit`).
     auto_fit_suspend: u32,
     /// Global columns touched while auto-fit is suspended.
     auto_fit_pending: BTreeSet<usize>,
+    /// Low main columns touched while auto-fit is suspended (bits 0..64,
+    /// global column `MARGIN_COLS + bit`). This avoids a BTreeSet search for
+    /// the first 64 main columns during import.
+    auto_fit_pending_mask: u64,
     // --- View-sort cache ---
     /// Bumped on every stored-content/extent/spill mutation.
     data_revision: u64,
@@ -1060,16 +1322,20 @@ const MAIN_ROWS_DENSE: u32 = 1 << 26;
 
 impl MainRows {
     /// Mark `row` as holding content. Idempotent.
+    #[inline]
     fn set(&mut self, row: u32) {
         if row >= MAIN_ROWS_DENSE {
             self.high.insert(row);
             return;
         }
-        let word = (row / 64) as usize;
-        if word >= self.bits.len() {
+        let word = (row >> 6) as usize;
+        let bit = 1u64 << (row & 63);
+        if let Some(slot) = self.bits.get_mut(word) {
+            *slot |= bit;
+        } else {
             self.bits.resize(word + 1, 0);
+            self.bits[word] = bit;
         }
-        self.bits[word] |= 1u64 << (row % 64);
     }
 
     /// Mark `row` as empty.
@@ -1159,7 +1425,7 @@ impl Grid {
             min_extent_main_rows: 0,
             min_extent_main_cols: 0,
             main_row_counts: MainRows::default(),
-            main_col_counts: BTreeMap::new(),
+            main_col_counts: ColCounts::default(),
             left_row_counts: BTreeMap::new(),
             left_col_counts: BTreeMap::new(),
             right_row_counts: BTreeMap::new(),
@@ -1169,9 +1435,10 @@ impl Grid {
             footer_row_counts: BTreeMap::new(),
             footer_col_counts: BTreeMap::new(),
             formula_cell_count: 0,
-            col_content_widths: BTreeMap::new(),
+            col_content_widths: WidthIndex::default(),
             auto_fit_suspend: 0,
             auto_fit_pending: BTreeSet::new(),
+            auto_fit_pending_mask: 0,
             data_revision: 0,
             sort_cache: RefCell::new(None),
         };
@@ -1182,6 +1449,7 @@ impl Grid {
     // Occupancy index (ALGORITHMS.md §1, §3)
     // ------------------------------------------------------------------
 
+    #[inline]
     fn occ_inc<K: Ord>(map: &mut BTreeMap<K, usize>, key: K) {
         *map.entry(key).or_insert(0) += 1;
     }
@@ -1195,28 +1463,45 @@ impl Grid {
         }
     }
 
+    /// ASCII test in 8-byte words. `str::is_ascii` uses `usize` words, so it
+    /// checks 4 bytes at a time on P32L64 and needs two loop passes for an
+    /// 8-byte value; a `u64` word check does the same work in one load on both
+    /// targets.
+    #[inline]
+    fn is_ascii_words(bytes: &[u8]) -> bool {
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            let word = u64::from_ne_bytes(chunk.try_into().unwrap());
+            if word & 0x8080_8080_8080_8080 != 0 {
+                return false;
+            }
+        }
+        chunks.remainder().iter().all(|&b| b < 0x80)
+    }
+
     /// Display width a stored value contributes (`chars + 1`), matching the
     /// per-cell term in `content_width_for_column`.
+    #[inline]
     fn display_width(value: &str) -> usize {
-        value.chars().count() + 1
-    }
-
-    /// One counter per (global column, display width) pair.
-    fn width_inc(map: &mut BTreeMap<(usize, usize), usize>, col: usize, w: usize) {
-        *map.entry((col, w)).or_insert(0) += 1;
-    }
-
-    fn width_dec(map: &mut BTreeMap<(usize, usize), usize>, col: usize, w: usize) {
-        if let Some(cnt) = map.get_mut(&(col, w)) {
-            *cnt -= 1;
-            if *cnt == 0 {
-                map.remove(&(col, w));
-            }
+        if Self::is_ascii_words(value.as_bytes()) {
+            value.len() + 1
+        } else {
+            value.chars().count() + 1
         }
     }
 
+    /// One counter per (global column, display width) pair.
+    #[inline]
+    fn width_inc(map: &mut WidthIndex, col: usize, w: usize) {
+        map.inc(col, w);
+    }
+
+    fn width_dec(map: &mut WidthIndex, col: usize, w: usize) {
+        map.dec(col, w);
+    }
+
     fn width_replace(
-        map: &mut BTreeMap<(usize, usize), usize>,
+        map: &mut WidthIndex,
         col: usize,
         old_w: usize,
         new_w: usize,
@@ -1229,6 +1514,7 @@ impl Grid {
 
     /// Adjust the formula-cell counter for a write transition (`None` old =
     /// fresh insert). Counts the same predicate `refresh_spills` scans for.
+    #[inline]
     fn note_formula_replace(&mut self, old: Option<&String>, new_is_formula: bool) {
         let old_is = old.is_some_and(|v| is_formula(v));
         if old_is != new_is_formula {
@@ -1278,15 +1564,16 @@ impl Grid {
         }
         let pivot = MARGIN_COLS + old_main_cols;
         let delta = new_main_cols as isize - old_main_cols as isize;
-        let mut out = BTreeMap::new();
-        for ((col, w), cnt) in std::mem::take(&mut self.col_content_widths) {
+        let old = std::mem::take(&mut self.col_content_widths);
+        let mut out = WidthIndex::default();
+        old.for_each(|col, w, cnt| {
             let key = if col >= pivot {
                 (col as isize + delta) as usize
             } else {
                 col
             };
-            *out.entry((key, w)).or_insert(0) += cnt;
-        }
+            out.add(key, w, cnt);
+        });
         self.col_content_widths = out;
     }
 
@@ -1349,7 +1636,7 @@ impl Grid {
         let mut col_counts = std::mem::take(&mut self.main_col_counts);
         self.main.for_each_addr(&mut |r, c| {
             rows.set(r);
-            Self::occ_inc(&mut col_counts, c);
+            col_counts.inc(c);
         });
         self.main_row_counts = rows;
         self.main_col_counts = col_counts;
@@ -1559,6 +1846,12 @@ impl Grid {
         }
         self.auto_fit_suspend -= 1;
         if self.auto_fit_suspend == 0 {
+            let mut mask = std::mem::take(&mut self.auto_fit_pending_mask);
+            while mask != 0 {
+                let col = MARGIN_COLS + mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                self.auto_fit_column(col);
+            }
             for col in std::mem::take(&mut self.auto_fit_pending) {
                 self.auto_fit_column(col);
             }
@@ -1566,8 +1859,15 @@ impl Grid {
     }
 
     /// Record a global-column touch for deferred fitting, or fit immediately.
+    #[inline]
     fn note_column_touched(&mut self, global_col: usize) {
         if self.auto_fit_suspend > 0 {
+            if let Some(c) = global_col.checked_sub(MARGIN_COLS) {
+                if c < 64 {
+                    self.auto_fit_pending_mask |= 1u64 << c;
+                    return;
+                }
+            }
             self.auto_fit_pending.insert(global_col);
         } else {
             self.auto_fit_column(global_col);
@@ -1754,7 +2054,7 @@ impl Grid {
         // Compute new main cols from the occupancy index (ALGORITHMS.md §2.7):
         // same maxima the full scans produced, in O(log n).
         let mut max_col_plus1: u32 = 0;
-        if let Some(&c) = self.main_col_counts.keys().next_back() {
+        if let Some(c) = self.main_col_counts.max_key() {
             max_col_plus1 = max_col_plus1.max(c.saturating_add(1));
         }
         for col in self
@@ -1929,9 +2229,8 @@ impl Grid {
     /// contributing `chars + 1`, floored at 4, `None` when empty.
     pub fn content_width_for_column(&self, global_col: usize) -> Option<usize> {
         self.col_content_widths
-            .range((global_col, 0)..=(global_col, usize::MAX))
-            .next_back()
-            .map(|(&(_col, maxw), _)| maxw.max(4))
+            .max_width(global_col)
+            .map(|maxw| maxw.max(4))
     }
 
     pub fn auto_fit_column(&mut self, global_col: usize) {
@@ -2222,28 +2521,28 @@ impl Grid {
     /// the store copies the bytes and drops them, so nothing has to be
     /// allocated per field. `set` keeps taking an owned `String` for the
     /// paths that really own one (headers, margins, spills, error text).
-    pub fn set_main_cell(&mut self, r: u32, c: u32, value: &str) {
+    #[inline]
+    fn set_main_cell_inner(&mut self, r: u32, c: u32, value: &str) -> bool {
         debug_assert!(!value.is_empty());
         let gc = MARGIN_COLS + c as usize;
-        self.extent_main_rows = self.extent_main_rows.max(r + 1);
         // Growing the main width shifts right-margin globals, so the
         // content-width buckets keyed by global must be re-keyed.
         let old_cols = self.extent_main_cols as usize;
         let grew_cols = c + 1 > self.extent_main_cols;
-        self.extent_main_cols = self.extent_main_cols.max(c + 1);
         if grew_cols {
+            self.extent_main_cols = c + 1;
             // Re-key before this cell's own bucket is added, so its new-global
             // key is not shifted with the right margin.
             self.shift_width_index(old_cols, self.extent_main_cols as usize);
         }
         let w = Self::display_width(value);
         let new_is_formula = is_formula(value);
-        match self.main.insert(r, c, value) {
+        let inserted = match self.main.insert(r, c, value) {
             None => {
-                self.main_row_counts.set(r);
-                Self::occ_inc(&mut self.main_col_counts, c);
+                self.main_col_counts.inc(c);
                 Self::width_inc(&mut self.col_content_widths, gc, w);
                 self.note_formula_replace(None, new_is_formula);
+                true
             }
             Some(old) => {
                 self.note_formula_replace(Some(&old), new_is_formula);
@@ -2253,9 +2552,94 @@ impl Grid {
                     Self::display_width(&old),
                     w,
                 );
+                false
+            }
+        };
+        self.note_column_touched(gc);
+        inserted
+    }
+
+    pub fn set_main_cell(&mut self, r: u32, c: u32, value: &str) {
+        let inserted = self.set_main_cell_inner(r, c, value);
+        self.extent_main_rows = self.extent_main_rows.max(r + 1);
+        if inserted {
+            self.main_row_counts.set(r);
+        }
+    }
+
+    /// Store one field slice of an unquoted row. False when the field is empty.
+    #[inline(always)]
+    fn set_main_row_field_bytes(&mut self, r: u32, c: u32, bytes: &[u8]) -> bool {
+        if bytes.is_empty() {
+            return false;
+        }
+        // SAFETY: `line` is valid UTF-8 and the delimiter is ASCII, so it
+        // cannot split a multi-byte character. Every field slice is valid
+        // UTF-8.
+        let val = unsafe { std::str::from_utf8_unchecked(bytes) };
+        self.set_main_cell_inner(r, c, val);
+        true
+    }
+
+    /// Import one unquoted main row split on `delim`. Returns the field count.
+    ///
+    /// This avoids a field vector allocation per line and marks the row and
+    /// its extent once instead of once per cell. Quoted CSV rows still take
+    /// the owned parser path.
+    pub fn set_main_row_unquoted(&mut self, r: u32, line: &str, delim: char) -> usize {
+        let mut count = 0usize;
+        let mut any_nonempty = false;
+        if delim.is_ascii() {
+            let d = delim as u8;
+            let bytes = line.as_bytes();
+            let n = bytes.len();
+            const LO: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+            const HI: u64 = 0x8080_8080_8080_8080;
+            let rep = (d as u64) * 0x0101_0101_0101_0101;
+            let mut field_start = 0usize;
+            for (ci, chunk) in bytes.chunks_exact(8).enumerate() {
+                let word = u64::from_le_bytes(chunk.try_into().unwrap());
+                let x = word ^ rep;
+                // Exact high-bit mask of zero bytes in each lane.
+                let mut mask = !(((x & LO) + LO) | x | LO) & HI;
+                let base = ci * 8;
+                while mask != 0 {
+                    let byte_i = (mask.trailing_zeros() as usize) >> 3;
+                    mask &= mask - 1;
+                    let end = base + byte_i;
+                    any_nonempty |=
+                        self.set_main_row_field_bytes(r, count as u32, &bytes[field_start..end]);
+                    count += 1;
+                    field_start = end + 1;
+                }
+            }
+            let mut i = n & !7;
+            while i < n {
+                if bytes[i] == d {
+                    any_nonempty |=
+                        self.set_main_row_field_bytes(r, count as u32, &bytes[field_start..i]);
+                    count += 1;
+                    field_start = i + 1;
+                }
+                i += 1;
+            }
+            any_nonempty |=
+                self.set_main_row_field_bytes(r, count as u32, &bytes[field_start..n]);
+            count += 1;
+        } else {
+            for (c, val) in line.split(delim).enumerate() {
+                count = c + 1;
+                if !val.is_empty() {
+                    self.set_main_cell_inner(r, c as u32, val);
+                    any_nonempty = true;
+                }
             }
         }
-        self.note_column_touched(gc);
+        if any_nonempty {
+            self.extent_main_rows = self.extent_main_rows.max(r + 1);
+            self.main_row_counts.set(r);
+        }
+        count
     }
 
     pub fn set(&mut self, addr: &CellAddr, value: String) {
@@ -2354,7 +2738,7 @@ impl Grid {
                         if !self.main.row_has_cells(r) {
                             self.main_row_counts.clear_row(r);
                         }
-                        Self::occ_dec(&mut self.main_col_counts, &c);
+                        self.main_col_counts.dec(c);
                         self.note_formula_replace(Some(&old), false);
                         Self::width_dec(
                             &mut self.col_content_widths,
@@ -2582,9 +2966,9 @@ impl Grid {
             self.main.insert(r, new_pos_of_old[c as usize], &v);
         }
         // Permute main-column occupancy the same way (row counts unaffected).
-        let mut next_main_cols = BTreeMap::new();
+        let mut next_main_cols = ColCounts::default();
         for (old_c, cnt) in self.main_col_counts.iter() {
-            next_main_cols.insert(new_pos_of_old[*old_c as usize], *cnt);
+            next_main_cols.insert(new_pos_of_old[old_c as usize], cnt);
         }
         self.main_col_counts = next_main_cols;
 
@@ -2751,6 +3135,10 @@ impl GridImpl for Grid {
 
     fn set_main_cell(&mut self, r: u32, c: u32, value: &str) {
         self.set_main_cell(r, c, value)
+    }
+
+    fn set_main_row_unquoted(&mut self, r: u32, line: &str, delim: char) -> usize {
+        self.set_main_row_unquoted(r, line, delim)
     }
 
     fn ensure_extent_for_cursor(&mut self, row: usize, col: usize) -> bool {
@@ -3276,7 +3664,7 @@ mod tests {
             "main row index lists a row past the extent"
         );
         assert_eq!(
-            g.main_col_counts.values().sum::<usize>(),
+            g.main_col_counts.total(),
             g.main.len(),
             "main col counts disagree with stored cells"
         );
@@ -3477,12 +3865,14 @@ mod tests {
             (CellAddr::Main { row: 1, col: 0 }, "a".to_string()),
             (CellAddr::Main { row: 2, col: 0 }, "alphabet soup".to_string()),
             (CellAddr::Main { row: 0, col: 1 }, "xy".to_string()),
+            (CellAddr::Main { row: 0, col: 63 }, "mask boundary".to_string()),
+            (CellAddr::Main { row: 0, col: 64 }, "set boundary".to_string()),
         ];
-        let mut seq = Grid::new(3, 2);
+        let mut seq = Grid::new(3, 65);
         for (addr, v) in &cells {
             seq.set(addr, v.clone());
         }
-        let mut batched = Grid::new(3, 2);
+        let mut batched = Grid::new(3, 65);
         batched.set_many(cells);
         assert_eq!(batched.col_width_overrides, seq.col_width_overrides);
         assert!(batched.main.equals(&seq.main));
@@ -3657,7 +4047,7 @@ mod tests {
             );
         }
         // Counter totals must equal stored-cell counts exactly.
-        let indexed: usize = g.col_content_widths.values().sum();
+        let indexed: usize = g.col_content_widths.total();
         assert_eq!(
             indexed,
             g.main.len() + g.left.len() + g.right.len() + g.header.len() + g.footer.len(),
