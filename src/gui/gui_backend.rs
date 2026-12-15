@@ -3117,6 +3117,10 @@ fn grow_for_trailing_blank(
 /// When `allow_shrink` is false only growth runs (fresh loads/switches must
 /// not second-guess the file's stored extent); navigation and post-delete
 /// refresh pass true so abandoned growth trims back.
+/// How many body columns/rows the sheet keeps in extent so the margin bands
+/// under the viewport (`]A`, `]B`, ... and `_1`, `_2`, ...) are on screen.
+const MARGIN_VIEW_COLS: usize = 3;
+
 fn maintain_extent(state: &GuiState, allow_shrink: bool) {
     let app = state.app_mut();
     let cursor = app.core.cursor;
@@ -3237,6 +3241,21 @@ fn maintain_extent(state: &GuiState, allow_shrink: bool) {
     }
     grid.set_min_extent(target_r as u32, target_c as u32);
     grid.shrink_to_content();
+    // Shrinking to content can drop the body below what the window shows --
+    // a wide body collapses to one column, which leaves no right margin on
+    // screen at all. The margin columns (`]A`, `]B`, ...) and rows (`_1`,
+    // `_2`, ...) are sheet chrome, so keep room for a few of each after the
+    // shrink, whatever the content is.
+    let sheet = state.app_mut().core.workbook.active_sheet_mut();
+    let grid = &mut sheet.grid;
+    let want_cols = target_c.max(MARGIN_VIEW_COLS);
+    while grid.main_cols() < want_cols {
+        grid.grow_main_col_at_right();
+    }
+    let want_rows = target_r.max(MARGIN_VIEW_COLS);
+    while grid.main_rows() < want_rows {
+        grid.grow_main_row_at_bottom();
+    }
 }
 
 /// Open one blank body row/column beyond the cursor when it sits exactly
