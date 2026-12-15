@@ -911,20 +911,27 @@ impl GuiState {
 // Rendering
 // ---------------------------------------------------------------------------
 
-/// True for data cells outside the main body: left/right margin columns,
-/// header rows, footer rows. Margin zones render dimmer than body content.
-fn is_margin_cell(
-    logical_row: usize,
-    global_col: usize,
-    hr: usize,
-    mr: usize,
-    lm: usize,
-    mc: usize,
-) -> bool {
-    !(logical_row >= hr
-        && logical_row < hr + mr
-        && global_col >= lm
-        && global_col < lm + mc)
+/// True for cells outside the main body: left/right margin columns, header
+/// rows, footer rows. Margin zones render dimmer than body content.
+///
+/// The address comes from [`render::cell_addr_for_coords`], the very function
+/// `fill_cells` uses to decide which cell each position holds, so the shade
+/// and the contents cannot disagree. Deciding the bands here instead put a
+/// body row in the footer band: a display list that starts *at* the body
+/// (`[HEADER_ROWS, ...]`) names no header row, so its body begins at
+/// position 0 rather than at the header band's end.
+fn is_margin_cell(addr: &CellAddr, lm: usize, mc: usize) -> bool {
+    match addr {
+        // The body itself.
+        CellAddr::Main { .. } => mc == 0,
+        // A header/footer cell sits in the body only over a main column.
+        CellAddr::Header { col, .. } | CellAddr::Footer { col, .. } => {
+            let global_col = col.to_global(mc);
+            !(global_col >= lm && global_col < lm + mc)
+        }
+        // A header/footer row's margin, and the body's left/right margins.
+        CellAddr::Left { .. } | CellAddr::Right { .. } => true,
+    }
 }
 
 fn render_to(
@@ -984,6 +991,8 @@ fn render_to(
             let cx = row_label_w() + col_ixs.iter().take(ci).map(|&pc| *col_widths.get(&pc).unwrap_or(&8) as f64 * char_w()).sum::<f64>();
 
             let key = (ri as u32, c as u32);
+            // The same address `fill_cells` stored this cell under.
+            let cell_addr = render::cell_addr_for_coords(logical_row, hr, mr, c, lm, mc);
             let raw_text = model.cells.get(&key).map(|s| s.as_str()).unwrap_or("");
             // The model stores the style bit; painting needs the enum (the
             // inverse of the conversion `render::GridSink` applies on write).
@@ -1009,7 +1018,7 @@ fn render_to(
                 if is_editing { pal.cell_editing() } else { pal.cell_cursor() }
             } else if in_selection {
                 pal.cell_selected()
-            } else if is_margin_cell(logical_row, c, hr, mr, lm, mc) {
+            } else if is_margin_cell(&cell_addr, lm, mc) {
                 // Margin-zone cells render dimmer so margins read as
                 // subordinate to body content — including the first margin
                 // row/col (_1/]A), same gray as the rest of the margin.
@@ -10360,6 +10369,37 @@ mod fill_tests {
         );
     }
 
+
+    /// The margin shade must follow the cell's *address*, so the body stays
+    /// paper white.
+    ///
+    /// Regression (wasm): `render_to` classified cells by comparing the row's
+    /// logical address against `HEADER_ROWS` (a ~1e9 sentinel, not a count),
+    /// which put every cell in a margin band: the sheet painted as one grey
+    /// field with no white data cells. A later attempt classified by the
+    /// position in the display list, which fails for a list that starts at
+    /// the body itself. Use the address `fill_cells` stored the cell under.
+    #[test]
+    fn only_margin_bands_take_the_margin_shade() {
+        let lm = MARGIN_COLS;
+        let mc = 2usize;
+        let hr = HEADER_ROWS;
+        let body = |addr| is_margin_cell(&addr, lm, mc);
+        // Body cells are white...
+        assert!(!body(CellAddr::Main { row: 0, col: 0 }));
+        assert!(!body(CellAddr::Main { row: 0, col: 1 }));
+        // ...and every other band is shaded.
+        assert!(body(CellAddr::Left { row: 0, col: lm - 1 }));
+        assert!(body(CellAddr::Right { row: 0, col: 0 }));
+        assert!(body(CellAddr::Header {
+            row: (hr - 1) as u32,
+            col: crate::grid::ColumnAddr::Left(lm - 1),
+        }));
+        assert!(body(CellAddr::Footer {
+            row: 0,
+            col: crate::grid::ColumnAddr::Right(0),
+        }));
+    }
 
     /// `cursor_display_row_index` must return a position in the display list,
     /// not the row's address.
