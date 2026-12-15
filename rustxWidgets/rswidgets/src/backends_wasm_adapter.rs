@@ -3550,6 +3550,22 @@ impl SimpleAction {
         }
 
         fn stroke_rect(&mut self, x: f64, y: f64, w: f64, h: f64, r: f64, g: f64, b: f64, a: f64, lw: f64) {
+            // A vertical rule expressed as a zero-width box: the shared
+            // renderer asks for a cell's left edge this way (`w = 0`,
+            // `h = row height`). A rectangle has no area, so the guard below
+            // would drop it -- and with it every vertical gridline between
+            // cells (each sub-pixel stroke is drawn as one edge, a horizontal
+            // one for a wide box). Draw the rule the caller means.
+            if w <= 0.0 && h > 0.0 && lw < 1.0 {
+                self.set_fill_str(&Self::rgba(r, g, b, a));
+                self.ctx.fill_rect(x.floor(), y.floor(), 1.0, h.round().max(1.0));
+                return;
+            }
+            if w > 0.0 && h <= 0.0 && lw < 1.0 {
+                self.set_fill_str(&Self::rgba(r, g, b, a));
+                self.ctx.fill_rect(x.floor(), y.floor(), w.round().max(1.0), 1.0);
+                return;
+            }
             // A stroke straddles its path, so a 1px line at an integer
             // coordinate is half outside the shape it outlines and half
             // outside the cell -- and under a scale it is antialiased across
