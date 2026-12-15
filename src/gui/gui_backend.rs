@@ -1041,9 +1041,14 @@ fn render_to(
                 dc.stroke_rect(cx, ry, cw, row_h(), acc.0, acc.1, acc.2, 1.0, 2.0);
             }
 
-            // Grid lines
+            // Grid lines. Both edges are drawn on purpose: the adapter
+            // renders a sub-pixel stroke as a single filled edge (a horizontal
+            // one for a wide box), so a cell's *left* boundary would never be
+            // drawn -- the vertical lines between cells would be missing --
+            // and each column gap would read as one merged cell spanning two.
             let g = pal.gridline();
             dc.stroke_rect(cx, ry, cw, row_h(), g.0, g.1, g.2, 1.0, 0.5);
+            dc.stroke_rect(cx, ry, 0.0, row_h(), g.0, g.1, g.2, 1.0, 0.5);
 
             if !raw_text.is_empty() {
                 match style {
@@ -1456,9 +1461,18 @@ fn displayed_rows(state: &GuiState) -> Vec<usize> {
         let app = state.app_mut();
         let sheet = app.core.workbook.active_sheet_mut();
         // The body, not the terminal's window: that one pads a window with
-        // rows from the 999_999_999-row header band *above* the cursor, which
-        // pushes a one-row body off screen (see `visible_main_row_indices`).
-        ui_core::visible_main_row_indices(sheet, app.core.cursor, state.data_rows.get(), prev)
+        // rows from the 999_999_999-row header band *above* the cursor, so a
+        // short body is pushed off screen (see `visible_main_row_indices`).
+        // `data_rows` is the viewport height; the body's own size is
+        // `recompute_viewport`'s business.
+        let main_rows = sheet.grid.main_rows();
+        ui_core::visible_main_row_indices(
+            sheet,
+            app.core.cursor,
+            main_rows,
+            state.data_rows.get(),
+            prev,
+        )
     };
 
     let (pinned, _) = pinned_sets(state);
@@ -1466,6 +1480,36 @@ fn displayed_rows(state: &GuiState) -> Vec<usize> {
 }
 
 /// Display columns with pins merged in (frozen first). See [`displayed_rows`].
+/// How many body columns fit the canvas width, for the sheet as it is laid
+/// out now.
+///
+/// Widths are the grid's own (auto-fit) widths -- `render_to` draws each cell
+/// at `col_width * char_w()` -- so this must sum real widths, not assume a
+/// nominal five characters. One extra column is included: the frame ends on a
+/// cell boundary only by luck, and the right margin (or the far edge of the
+/// body) should close the sheet rather than leave paper behind it.
+fn cols_that_fit(state: &GuiState) -> usize {
+    let (w, _) = state.canvas_size.get();
+    let w = if w > 0 { w } else { state.canvas.measure().0 as i32 };
+    if w <= 0 {
+        return state.data_cols.get().max(1);
+    }
+    let avail = (w as f64 - row_label_w()).max(0.0);
+    let app = state.app_ref();
+    let sheet = app.core.workbook.active_sheet();
+    let lm = MARGIN_COLS;
+    // The extent may be short of the width; the body grows to the viewport
+    // (`visible_main_col_indices`), so measure against what will be there.
+    let mc = sheet.grid.main_cols().max(state.data_cols.get()).max(1);
+    let mut used = 0.0;
+    let mut n = 0usize;
+    while n < mc && used + display_col_width(sheet, lm + n, mc) as f64 * char_w() <= avail {
+        used += display_col_width(sheet, lm + n, mc) as f64 * char_w();
+        n += 1;
+    }
+    (n + 1).min(mc).max(1)
+}
+
 fn displayed_cols(state: &GuiState) -> Vec<usize> {
     // The body, not a terminal-style window: the left margin is 702 columns
     // wide, so a `dim`-sized window of it is almost all margin and the sheet
@@ -1473,8 +1517,17 @@ fn displayed_cols(state: &GuiState) -> Vec<usize> {
     let prev_col = state.viewport_anchor.get().map(|(_, c)| c).unwrap_or(0);
     let col_ixs = {
         let app = state.app_mut();
-        let cols = state.data_cols.get().max(1);
-        ui_core::visible_main_col_indices(app.core.workbook.active_sheet_mut(), cols, prev_col)
+        // The body's extent (grown in `recompute_viewport`) and the
+        // viewport's width, so "show every data column" holds on a wide sheet.
+        let viewport = cols_that_fit(state).max(1);
+        let extent = app.core.workbook.active_sheet().grid.main_cols();
+        let extent = extent.max(viewport);
+        ui_core::visible_main_col_indices(
+            app.core.workbook.active_sheet_mut(),
+            extent,
+            viewport,
+            prev_col,
+        )
     };
     let (_, pinned) = pinned_sets(state);
     union_pinned(&col_ixs, &pinned)
@@ -2895,9 +2948,11 @@ fn recompute_viewport(state: &GuiState) {
     // store), and the frame is then painted into a surface whose last few
     // pixels would otherwise be paper. An extra row is one `visible_*` entry
     // the renderer clips anyway; a clipped edge is permanent.
+    let main_rows = app.core.workbook.active_sheet().grid.main_rows();
     let (display_rows, _) = ui_core::visible_main_row_indices(
         app.core.workbook.active_sheet_mut(),
         app.core.cursor,
+        main_rows,
         state.data_rows.get() + 1,
         prev_r,
     );
@@ -2905,9 +2960,11 @@ fn recompute_viewport(state: &GuiState) {
     // its first main column. A terminal-style window over the 702-wide left
     // margin would leave the cursor "outside" it and scroll the sheet to a
     // margin nobody is looking at.
+    let extent_cols = app.core.workbook.active_sheet().grid.main_cols();
     let col_ixs = ui_core::visible_main_col_indices(
         app.core.workbook.active_sheet_mut(),
-        state.data_cols.get().max(1),
+        extent_cols,
+        cols_that_fit(state).max(1),
         _prev_c,
     );
     if !display_rows.contains(&cursor_row) || !col_ixs.contains(&cursor_col) {

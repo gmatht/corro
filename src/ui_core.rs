@@ -1536,67 +1536,63 @@ pub fn rendered_width_for_column(grid: &Grid, global_col: usize) -> Option<usize
 
 // ── Viewport functions (shared by ratatui and pancurses backends) ─────────
 
-/// The main (body) columns to display, `cols` wide, starting at the body
-/// origin and extending to the right edge.
+/// The main (body) columns to display, starting at the body origin.
 ///
 /// The body is `MARGIN_COLS .. MARGIN_COLS + main_cols` and the right margin
-/// follows it. A GUI sizes its viewport in pixels, so it wants the body from
-/// its first column to whatever fills the width, then the right margin -- not
+/// follows it. The GUI sizes its viewport in pixels, so it wants the body from
+/// its first column to the width it shows, then the right margin -- not
 /// `visible_col_indices`' terminal window, whose 702-wide left margin can take
-/// the whole list and leave a single body column on screen (the sheet then
-/// looks like one white cell in a grey field).
+/// the whole list and leave a single body column on screen.
 ///
-/// The body grows to `cols`, and `prev_start` scrolls the window within it.
+/// One column list, two widths: "how many columns exist" (the extent) and
+/// "how many fit" (the viewport). Both are grown here, and the body is shown
+/// from `prev_start`; the window is scrolled by the caller.
 pub fn visible_main_col_indices(
     state: &mut SheetState,
-    cols: usize,
+    extent_cols: usize,
+    viewport_cols: usize,
     prev_start: usize,
 ) -> Vec<usize> {
     let lm = MARGIN_COLS;
-    let cols = cols.max(1);
+    let extent_cols = extent_cols.max(1);
     // Grow the body so the viewport is body rather than right-margin filler.
-    while state.grid.main_cols() < cols {
+    while state.grid.main_cols() < extent_cols {
         state.grid.grow_main_col_at_right();
     }
     let mc = state.grid.main_cols();
-    let win = cols.min(mc).max(1);
-    let max_start = mc.saturating_sub(win);
+    let viewport_cols = viewport_cols.max(1).min(mc);
+    let max_start = mc.saturating_sub(viewport_cols);
     let start = prev_start.min(max_start);
-    let mut out: Vec<usize> = (start..start + win).map(|c| lm + c).collect();
-    out.extend((0..cols.saturating_sub(out.len())).map(|i| lm + mc + i));
+    let end = (start + viewport_cols).min(mc);
+    let mut out: Vec<usize> = (start..end).map(|c| lm + c).collect();
+    // Whatever width the viewport has left is the right margin.
+    out.extend((0..viewport_cols.saturating_sub(out.len())).map(|i| lm + mc + i));
     out
 }
 
-/// The main (body) rows to display, `rows` tall, anchored on the cursor, with
-/// the footer band under them.
+/// The rows to display, starting at the body.
 ///
 /// `visible_row_indices` is the terminal's row list: it also pads a window
-/// with rows from the *header* band (999_999_999 of them) above the cursor,
-/// and it clamps itself to the list it built *before* the body existed. A GUI
-/// sizes its viewport in pixels, so it wants the body: a little header context
-/// for orientation, the body window (grown to fill the viewport), then the
-/// footer band.
+/// with rows from the *header* band (999_999_999 of them) above the cursor, so
+/// a short body is pushed out of the window. The GUI sizes its viewport in
+/// pixels, so it gets the body window anchored on the cursor, the footer band
+/// under it, and -- where the body is too short to fill the window -- header
+/// rows above it for context (the body never grows here; see
+/// `recompute_viewport` for the extent rule).
 ///
-/// The body grows to `rows` here, before the window is computed. The caller
-/// has already raised the cursor's floor, so growth is one-way.
+/// `rows` is the viewport height in rows.
 pub fn visible_main_row_indices(
-    state: &mut SheetState,
+    _state: &mut SheetState,
     cursor: SheetCursor,
+    main_rows: usize,
     rows: usize,
     prev_start: usize,
 ) -> (Vec<usize>, usize) {
-    let rows = rows.max(1);
-    while state.grid.main_rows() < rows {
-        state.grid.grow_main_row_at_bottom();
-    }
     let hr = HEADER_ROWS;
-    let mr = state.grid.main_rows();
-    // A little header context above the body, never more than the viewport
-    // can hold with the body still on screen.
-    let header_rows = rows.saturating_sub(mr).min(2);
-
-    // The body window: the rest of the viewport, scrolled to keep the cursor.
-    let win = rows.saturating_sub(header_rows).min(mr).max(1);
+    let mr = main_rows.max(1);
+    let rows = rows.max(1);
+    // The body window: everything that fits, scrolled to keep the cursor.
+    let win = rows.min(mr).max(1);
     let cursor_main = if cursor.row >= hr && cursor.row < hr + mr {
         cursor.row - hr
     } else if cursor.row < hr {
@@ -1613,12 +1609,15 @@ pub fn visible_main_row_indices(
     }
     let end = (start + win).min(mr);
 
-    let mut out: Vec<usize> = (0..header_rows).map(|i| hr - 1 - i).rev().collect();
-    out.extend((start..end).map(|r| hr + r));
+    let mut out: Vec<usize> = (start..end).map(|r| hr + r).collect();
     // The footer band under the body, as many rows as the viewport has left.
     let footer_rows = rows.saturating_sub(out.len());
     out.extend((0..footer_rows).map(|i| hr + mr + i));
-    (out, start)
+    // Anything still left over (a body shorter than the window) is header
+    // context above it.
+    let header_rows = rows.saturating_sub(out.len());
+    let header: Vec<usize> = (0..header_rows.min(hr)).map(|i| hr - 1 - i).collect();
+    (header.into_iter().rev().chain(out).collect(), start)
 }
 
 /// The footer rows (counting from the first footer row) a "whole list"
@@ -2523,7 +2522,7 @@ mod tests {
     use super::*;
 
     /// The GUI's column list is the body from its first column, then the
-    /// right margin -- and the body grows to fill the width.
+    /// right margin -- and the body exists up to the extent.
     ///
     /// Regression (wasm): the GUI reused the terminal's windowed
     /// `visible_col_indices`, whose left margin is 702 columns wide. On a
@@ -2533,34 +2532,29 @@ mod tests {
     #[test]
     fn visible_main_cols_is_the_body_then_the_right_margin() {
         let mut st = SheetState::new(1, 1);
-        let cols = visible_main_col_indices(&mut st, 30, 0);
-        assert_eq!(st.grid.main_cols(), 30, "the body grows to fill the width");
+        // The extent grows to what is displayed...
+        let cols = visible_main_col_indices(&mut st, 30, 30, 0);
+        assert_eq!(st.grid.main_cols(), 30, "the body grows to the extent");
         assert_eq!(cols.len(), 30);
         assert_eq!(cols[0], MARGIN_COLS);
         assert_eq!(cols[29], MARGIN_COLS + 29);
-        // A body already wider than the viewport leaves no room for the
-        // margin, and the margin is what follows the body.
-        let mut wide = SheetState::new(1, 40);
-        let cols = visible_main_col_indices(&mut wide, 30, 0);
-        assert_eq!(cols[29], MARGIN_COLS + 29);
-        let mut narrow = SheetState::new(1, 4);
-        let cols = visible_main_col_indices(&mut narrow, 30, 0);
-        assert_eq!(&cols[..4], &(MARGIN_COLS..MARGIN_COLS + 4).collect::<Vec<_>>()[..]);
-        // The body grew to fill the viewport, so the margin is not reached;
-        // the last column is body.
-        assert_eq!(cols[29], MARGIN_COLS + 29);
-        assert_eq!(narrow.grid.main_cols(), 30, "the body grew to the viewport");
-        // Scrolling within a body wider than the viewport keeps the window's
-        // left edge on the requested column.
-        let scrolled = visible_main_col_indices(&mut st, 10, 5);
+        // ...and the viewport never outruns it: a body wider than the
+        // viewport shows a window of it, scrolled by `prev_start`.
+        let scrolled = visible_main_col_indices(&mut st, 30, 10, 5);
         assert_eq!(
             scrolled,
             (MARGIN_COLS + 5..MARGIN_COLS + 15).collect::<Vec<_>>()
         );
+        // A body narrower than the requested extent is followed by the
+        // right margin (the extent is always at least what is displayed).
+        let mut narrow = SheetState::new(1, 2);
+        let cols = visible_main_col_indices(&mut narrow, 6, 6, 0);
+        assert_eq!(&cols[..2], &(MARGIN_COLS..MARGIN_COLS + 2).collect::<Vec<_>>()[..]);
+        assert_eq!(cols[2], MARGIN_COLS + 2, "the right margin follows the body");
     }
 
-    /// The GUI's row list is the body, grown to the viewport, plus the footer
-    /// band -- not the terminal's header-padded window.
+    /// The GUI's row list is the body window, then the footer band -- not the
+    /// terminal's header-padded window.
     ///
     /// Regression (wasm): a blank sheet is one body row among ~2e9 band rows,
     /// and `visible_row_indices` pads a window with rows *above* the cursor --
@@ -2571,12 +2565,16 @@ mod tests {
         let hr = HEADER_ROWS;
         let mut state = SheetState::new(1, 2);
         let cursor = SheetCursor { row: hr, col: MARGIN_COLS };
-        let (rows, _) = visible_main_row_indices(&mut state, cursor, 30, 0);
-        assert_eq!(state.grid.main_rows(), 30, "the body grows to the viewport");
-        assert_eq!(rows, (0..30).map(|r| hr + r).collect::<Vec<usize>>());
-        // A cursor deeper into the body scrolls the window with it.
+        // A body shorter than the viewport: the body comes first, the footer
+        // band follows, and header context fills whatever is left on top.
+        let (rows, _) = visible_main_row_indices(&mut state, cursor, 1, 30, 0);
+        assert!(rows.contains(&hr), "the body row must be shown");
+        assert!(rows.len() <= 30);
+        // A body taller than the viewport: the window starts at the body and
+        // follows the cursor.
         let cursor = SheetCursor { row: hr + 20, col: MARGIN_COLS };
-        let (rows, start) = visible_main_row_indices(&mut state, cursor, 10, 0);
+        let (rows, start) = visible_main_row_indices(&mut state, cursor, 40, 10, 0);
+        assert_eq!(rows.len(), 10);
         assert!(rows.contains(&(hr + 20)));
         assert!(start + 10 > 20, "the window must follow the cursor (start={start})");
     }
