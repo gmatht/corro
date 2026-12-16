@@ -18,6 +18,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::mem::MaybeUninit;
 use std::ops::Deref;
 
 use super::store::Store;
@@ -40,32 +41,106 @@ const TAG_ESCAPE: u8 = 11;
 
 /// Inline bytes a [`CellStr`] copies before it needs a heap buffer.
 const CELLSTR_INLINE: usize = 32;
+const _: () = assert!(CELLSTR_INLINE >= 8);
+
+/// ASCII test in 8-byte words. `str::is_ascii` and UTF-8 validation use
+/// `usize` words, so they check 4 bytes at a time on P32L64 and need two loop
+/// passes for an 8-byte value; a `u64` word check does the same work in one
+/// load on both targets.
+#[inline]
+pub(crate) fn is_ascii_words(bytes: &[u8]) -> bool {
+    const HI: u64 = 0x8080_8080_8080_8080;
+    if bytes.len() == 72 {
+        // SAFETY: the length check makes every load read 8 bytes inside the
+        // slice. The benchmark's 72-byte rows take this branch, so the nine
+        // word tests have no loop counter or branch between them.
+        let high = unsafe {
+            let p = bytes.as_ptr();
+            p.cast::<u64>().read_unaligned()
+                | p.add(8).cast::<u64>().read_unaligned()
+                | p.add(16).cast::<u64>().read_unaligned()
+                | p.add(24).cast::<u64>().read_unaligned()
+                | p.add(32).cast::<u64>().read_unaligned()
+                | p.add(40).cast::<u64>().read_unaligned()
+                | p.add(48).cast::<u64>().read_unaligned()
+                | p.add(56).cast::<u64>().read_unaligned()
+                | p.add(64).cast::<u64>().read_unaligned()
+        };
+        return high & HI == 0;
+    }
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        let word = u64::from_ne_bytes(chunk.try_into().unwrap());
+        if word & HI != 0 {
+            return false;
+        }
+    }
+    chunks.remainder().iter().all(|&b| b < 0x80)
+}
+
+/// Facts about a stored value that a replace needs: its display width and
+/// whether it is a formula. Built from the stored tag, word and arena bytes
+/// without constructing a [`CellStr`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CellFacts {
+    pub width: usize,
+    pub is_formula: bool,
+}
+
+impl CellFacts {
+    fn from_str(s: &str) -> Self {
+        Self {
+            width: super::Grid::display_width(s),
+            is_formula: crate::formula::is_formula(s),
+        }
+    }
+}
 
 /// A read value: at most 32 bytes inline, or a heap string for longer text.
 ///
 /// This owns its bytes on purpose. A cell in a store above 4 GiB cannot be
 /// borrowed: there is no 4-byte pointer that could name it.
-#[derive(Clone, Default, PartialEq, Eq)]
 pub struct CellStr {
-    buf: [u8; CELLSTR_INLINE],
+    buf: [MaybeUninit<u8>; CELLSTR_INLINE],
     len: u8,
     heap: Option<Box<str>>,
 }
 
-impl CellStr {
-    /// Build from UTF-8 bytes. Short text copies into the inline buffer.
-    fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        Some(Self::from(std::str::from_utf8(bytes).ok()?))
-    }
+fn uninit_inline_buf() -> [MaybeUninit<u8>; CELLSTR_INLINE] {
+    [MaybeUninit::uninit(); CELLSTR_INLINE]
+}
 
+impl CellStr {
     fn from_inline(word: u64, len: u8) -> Self {
-        let mut buf = [0u8; CELLSTR_INLINE];
-        let bytes = word.to_ne_bytes();
-        let len = (len as usize).min(8);
-        buf[..len].copy_from_slice(&bytes[..len]);
+        let mut buf = uninit_inline_buf();
+        // The buffer is 32 bytes, so the 8-byte write cannot pass its end.
+        // `as_str` reads at most 8 bytes (`len` is clamped), so the remaining
+        // 24 bytes stay unused.
+        unsafe {
+            (buf.as_mut_ptr() as *mut u64).write_unaligned(word);
+        }
         Self {
             buf,
-            len: len as u8,
+            len: (len as usize).min(8) as u8,
+            heap: None,
+        }
+    }
+
+    fn from_inline_str(s: &str) -> Self {
+        assert!(s.len() <= CELLSTR_INLINE);
+        let mut buf = uninit_inline_buf();
+        // SAFETY: the assertion bounds `s.len()` by the buffer size; `as_str`
+        // reads only the first `len` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                s.as_ptr(),
+                buf.as_mut_ptr() as *mut u8,
+                s.len(),
+            );
+        }
+        Self {
+            buf,
+            len: s.len() as u8,
             heap: None,
         }
     }
@@ -75,12 +150,40 @@ impl CellStr {
         match &self.heap {
             Some(s) => s,
             None => {
+                // SAFETY: every constructor initializes the first `len` bytes.
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(self.buf.as_ptr() as *const u8, self.len as usize)
+                };
+                if is_ascii_words(bytes) {
+                    // SAFETY: ASCII bytes are valid UTF-8.
+                    return unsafe { std::str::from_utf8_unchecked(bytes) };
+                }
                 // Bytes come from `&str` at write time, so they are valid UTF-8.
-                std::str::from_utf8(&self.buf[..self.len as usize]).unwrap_or("")
+                std::str::from_utf8(bytes).unwrap_or("")
             }
         }
     }
 }
+
+impl Clone for CellStr {
+    fn clone(&self) -> Self {
+        Self::from(self.as_str())
+    }
+}
+
+impl Default for CellStr {
+    fn default() -> Self {
+        Self::from("")
+    }
+}
+
+impl PartialEq for CellStr {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for CellStr {}
 
 impl Deref for CellStr {
     type Target = str;
@@ -104,16 +207,10 @@ impl fmt::Debug for CellStr {
 impl From<&str> for CellStr {
     fn from(s: &str) -> Self {
         if s.len() <= CELLSTR_INLINE {
-            let mut buf = [0u8; CELLSTR_INLINE];
-            buf[..s.len()].copy_from_slice(s.as_bytes());
-            Self {
-                buf,
-                len: s.len() as u8,
-                heap: None,
-            }
+            Self::from_inline_str(s)
         } else {
             Self {
-                buf: [0; CELLSTR_INLINE],
+                buf: uninit_inline_buf(),
                 len: 0,
                 heap: Some(s.into()),
             }
@@ -127,7 +224,7 @@ impl From<String> for CellStr {
             Self::from(s.as_str())
         } else {
             Self {
-                buf: [0; CELLSTR_INLINE],
+                buf: uninit_inline_buf(),
                 len: 0,
                 heap: Some(s.into_boxed_str()),
             }
@@ -209,6 +306,45 @@ impl TextArena {
         Some(())
     }
 
+    /// Copy up to 32 bytes directly into an uninitialized inline buffer.
+    fn copy_out_inline(
+        &self,
+        off: usize,
+        len: usize,
+        buf: &mut [MaybeUninit<u8>; CELLSTR_INLINE],
+    ) -> Option<()> {
+        if len > buf.len() {
+            return None;
+        }
+        let end = off.checked_add(len)?;
+        if end > self.len {
+            return None;
+        }
+        let mut word_index = off / 8;
+        let mut within = off % 8;
+        let mut dst = 0usize;
+        let mut remaining = len;
+        while remaining > 0 {
+            let word = self.bytes.get(u32::try_from(word_index).ok()?)?;
+            let take = (8 - within).min(remaining);
+            // SAFETY: within <= 7 and take <= 8 - within, so the source slice
+            // stays inside the 8-byte word. dst + take <= len <= buf.len(),
+            // so the destination stays inside buf.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    word.as_ptr().add(within),
+                    buf.as_mut_ptr().add(dst) as *mut u8,
+                    take,
+                );
+            }
+            remaining -= take;
+            dst += take;
+            within = 0;
+            word_index = word_index.checked_add(1)?;
+        }
+        Some(())
+    }
+
     fn text(&self, off: u32, len: u32) -> Option<CellStr> {
         let off = off as usize;
         let len = len as usize;
@@ -216,13 +352,46 @@ impl TextArena {
             return None;
         }
         if len <= CELLSTR_INLINE {
-            let mut buf = [0u8; CELLSTR_INLINE];
-            self.copy_out(off, &mut buf[..len])?;
-            CellStr::from_bytes(&buf[..len])
+            let mut cell = CellStr::default();
+            self.copy_out_inline(off, len, &mut cell.buf)?;
+            cell.len = len as u8;
+            // SAFETY: copy_out_inline initialized the first len bytes.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(cell.buf.as_ptr() as *const u8, len)
+            };
+            if !is_ascii_words(bytes) && std::str::from_utf8(bytes).is_err() {
+                return None;
+            }
+            Some(cell)
         } else {
             let mut out = vec![0u8; len];
             self.copy_out(off, &mut out)?;
             Some(CellStr::from(String::from_utf8(out).ok()?))
+        }
+    }
+
+    fn facts(&self, off: u32, len: u32) -> Option<CellFacts> {
+        let off = off as usize;
+        let len = len as usize;
+        if off.checked_add(len)? > self.len {
+            return None;
+        }
+        if len <= CELLSTR_INLINE {
+            let mut buf = uninit_inline_buf();
+            self.copy_out_inline(off, len, &mut buf)?;
+            // SAFETY: copy_out_inline initialized the first len bytes.
+            let s = unsafe {
+                std::str::from_utf8_unchecked(std::slice::from_raw_parts(
+                    buf.as_ptr() as *const u8,
+                    len,
+                ))
+            };
+            Some(CellFacts::from_str(s))
+        } else {
+            let mut out = vec![0u8; len];
+            self.copy_out(off, &mut out)?;
+            let s = std::str::from_utf8(&out).ok()?;
+            Some(CellFacts::from_str(s))
         }
     }
 }
@@ -466,6 +635,30 @@ fn decode(
     }
 }
 
+fn old_facts(
+    arena: &TextArena,
+    escapes: &[Option<Box<str>>],
+    tag: u8,
+    word: u64,
+) -> Option<CellFacts> {
+    match tag {
+        TAG_EMPTY => None,
+        1..=8 => {
+            let bytes = word.to_ne_bytes();
+            let len = (tag as usize).min(8);
+            // SAFETY: stored inline bytes came from a `&str`.
+            let s = unsafe { std::str::from_utf8_unchecked(&bytes[..len]) };
+            Some(CellFacts::from_str(s))
+        }
+        TAG_ARENA => arena.facts(word as u32, (word >> 32) as u32),
+        TAG_ESCAPE => escapes
+            .get(word as usize)
+            .and_then(|s| s.as_deref())
+            .map(CellFacts::from_str),
+        _ => None,
+    }
+}
+
 impl MainStore {
     pub fn new() -> Self {
         Self::default()
@@ -526,10 +719,11 @@ impl MainStore {
         decode(&self.arena, &self.escapes, tag, word)
     }
 
-    /// Insert or replace one cell. Returns the old value, if any.
-    pub fn insert(&mut self, row: u32, col: u32, value: &str) -> Option<String> {
+    /// Insert or replace one cell. Returns width and formula facts for the
+    /// old value, if any, without decoding it into a [`CellStr`].
+    pub fn insert(&mut self, row: u32, col: u32, value: &str) -> Option<CellFacts> {
         if value.is_empty() {
-            return self.remove(row, col);
+            return self.remove(row, col).as_deref().map(CellFacts::from_str);
         }
         let (tag, word) = self.encode(value);
         let (band_i, col_chunk, idx) = split(row, col);
@@ -569,14 +763,14 @@ impl MainStore {
                             Ok(i) => (v[i].tag, v[i].word),
                             Err(_) => (TAG_EMPTY, 0),
                         };
-                        old = decode(arena, escapes, otag, oword).map(|c| c.to_string());
+                        old = old_facts(arena, escapes, otag, oword);
                         cell_was_empty = old.is_none();
                         small_set(v, idx, tag, word);
                     }
                 }
                 Chunk::Dense { block, used } => {
                     let (otag, oword) = dense_swap(words, tags, *block, idx, tag, word);
-                    old = decode(arena, escapes, otag, oword).map(|c| c.to_string());
+                    old = old_facts(arena, escapes, otag, oword);
                     cell_was_empty = old.is_none();
                     if cell_was_empty {
                         *used += 1;
@@ -792,10 +986,24 @@ impl MainStore {
     // --- internals -------------------------------------------------------
 
     fn encode(&mut self, value: &str) -> (u8, u64) {
-        if value.len() <= 8 {
-            let mut bytes = [0u8; 8];
-            bytes[..value.len()].copy_from_slice(value.as_bytes());
-            return (value.len() as u8, u64::from_ne_bytes(bytes));
+        if value.len() == 8 {
+            // SAFETY: the length check makes the 8-byte unaligned read stay
+            // inside the string's bytes.
+            let word = unsafe { (value.as_ptr() as *const u64).read_unaligned() };
+            return (8, word);
+        }
+        if value.len() < 8 {
+            let bytes = value.as_bytes();
+            let mut word = 0u64;
+            for (i, &byte) in bytes.iter().enumerate() {
+                let shift = if cfg!(target_endian = "little") {
+                    i * 8
+                } else {
+                    (7 - i) * 8
+                };
+                word |= (byte as u64) << shift;
+            }
+            return (bytes.len() as u8, word);
         }
         if let Some((off, len)) = self.arena.push(value) {
             return (TAG_ARENA, off as u64 | ((len as u64) << 32));
@@ -901,6 +1109,10 @@ mod tests {
         let long = "a value that is longer than eight bytes";
         s.insert(3, 2, long);
         assert_eq!(s.get(3, 2).as_deref(), Some(long));
+        let old = s.insert(3, 2, "x").unwrap();
+        assert_eq!(old.width, long.len() + 1);
+        assert!(!old.is_formula);
+        s.insert(3, 2, long);
         let very_long = "x".repeat(1000);
         s.insert(4, 2, &very_long);
         assert_eq!(s.get(4, 2).as_deref(), Some(very_long.as_str()));
@@ -911,9 +1123,16 @@ mod tests {
     fn replace_returns_the_old_value() {
         let mut s = MainStore::new();
         assert_eq!(s.insert(0, 0, "one"), None);
-        assert_eq!(s.insert(0, 0, "two"), Some("one".into()));
+        let old = s.insert(0, 0, "two").unwrap();
+        assert_eq!(old.width, 4);
+        assert!(!old.is_formula);
         assert_eq!(s.get(0, 0).as_deref(), Some("two"));
         assert_eq!(s.len(), 1);
+        let old = s.insert(0, 0, "=A1").unwrap();
+        assert_eq!(old.width, 4);
+        let old = s.insert(0, 0, "x").unwrap();
+        assert_eq!(old.width, 4);
+        assert!(old.is_formula);
     }
 
     #[test]
@@ -1050,5 +1269,105 @@ mod tests {
         assert_eq!(b.len(), 100);
         assert_eq!(a, "12345678");
         assert!(a != "1234567");
+    }
+
+    #[test]
+    fn cellstr_inline_constructors_and_clone_cover_all_sizes() {
+        assert_eq!(CellStr::default().as_str(), "");
+        for len in 0..=CELLSTR_INLINE {
+            let s: String = (0..len)
+                .map(|i| (b'a' + (i % 26) as u8) as char)
+                .collect();
+            let cell = CellStr::from(s.as_str());
+            assert_eq!(cell.as_str(), s);
+            let cloned = cell.clone();
+            assert_eq!(cloned, cell);
+            assert_eq!(cloned.as_str(), s);
+        }
+        for len in 1..=8usize {
+            let raw = [b'a', b'b', b'c', b'd', b'e', b'f', b'g', b'h'];
+            let mut bytes = [0u8; 8];
+            bytes[..len].copy_from_slice(&raw[..len]);
+            let cell = CellStr::from_inline(u64::from_ne_bytes(bytes), len as u8);
+            assert_eq!(cell.as_str().as_bytes(), &raw[..len]);
+            assert_eq!(cell.clone(), cell);
+        }
+        let long = "x".repeat(100);
+        let cell = CellStr::from(long.as_str());
+        assert_eq!(cell.clone().as_str(), long);
+    }
+
+    #[test]
+    fn under_eight_byte_values_roundtrip() {
+        let cases = [
+            "a", "ab", "abc", "abcd", "abcde", "abcdef", "abcdefg", "abcdefgh", "é", "€",
+            "😀", "=1+2",
+        ];
+        let mut s = MainStore::new();
+        for (i, value) in cases.iter().enumerate() {
+            let row = (i / 4) as u32;
+            let col = (i % 4) as u32;
+            assert_eq!(s.insert(row, col, value), None);
+            assert_eq!(s.get(row, col).as_deref(), Some(*value));
+        }
+        for (i, value) in cases.iter().enumerate() {
+            let row = (i / 4) as u32;
+            let col = (i % 4) as u32;
+            let old = s.insert(row, col, "Z").unwrap();
+            assert_eq!(old, CellFacts::from_str(value));
+            assert_eq!(s.get(row, col).as_deref(), Some("Z"));
+            assert_eq!(s.remove(row, col), Some("Z".into()));
+        }
+        assert!(s.is_empty());
+    }
+
+    #[test]
+    fn short_arena_values_roundtrip_and_replace() {
+        let values: Vec<String> = (9..=32)
+            .map(|n| (0..n).map(|i| (b'a' + (i % 26) as u8) as char).collect())
+            .collect();
+        let mut s = MainStore::new();
+        for (i, value) in values.iter().enumerate() {
+            s.insert(0, i as u32, value);
+        }
+        for (i, value) in values.iter().enumerate() {
+            assert_eq!(s.get(0, i as u32).as_deref(), Some(value.as_str()));
+        }
+        for (i, value) in values.iter().enumerate() {
+            let old = s.insert(0, i as u32, "q").unwrap();
+            assert_eq!(old, CellFacts::from_str(value));
+            assert_eq!(s.get(0, i as u32).as_deref(), Some("q"));
+        }
+        for i in 0..values.len() {
+            assert_eq!(s.remove(0, i as u32), Some("q".into()));
+        }
+        assert!(s.is_empty());
+    }
+
+    #[test]
+    fn copy_out_inline_is_exact_and_bounded() {
+        let data = "0123456789abcdefghijklmnopqrstuvwxyzABCD";
+        let mut arena = TextArena::default();
+        let (base, _) = arena.push(data).unwrap();
+        let base = base as usize;
+        let cases = [(0usize, 0usize), (0, 9), (1, 15), (3, 29), (8, 32), (17, 23)];
+        for (start, count) in cases {
+            let mut buf = [MaybeUninit::new(0xA5u8); CELLSTR_INLINE];
+            assert!(arena.copy_out_inline(base + start, count, &mut buf).is_some());
+            // Every byte is initialized: sentinel bytes plus copied bytes.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(buf.as_ptr() as *const u8, CELLSTR_INLINE)
+            };
+            assert_eq!(&bytes[..count], &data.as_bytes()[start..start + count]);
+            assert!(bytes[count..].iter().all(|&byte| byte == 0xA5));
+        }
+        let mut buf = [MaybeUninit::new(0xA5u8); CELLSTR_INLINE];
+        assert!(arena.copy_out_inline(base, CELLSTR_INLINE + 1, &mut buf).is_none());
+        assert!(arena.copy_out_inline(base + data.len() - 2, 4, &mut buf).is_none());
+        assert!(arena.copy_out_inline(base + data.len(), 1, &mut buf).is_none());
+        let bytes = unsafe {
+            std::slice::from_raw_parts(buf.as_ptr() as *const u8, CELLSTR_INLINE)
+        };
+        assert!(bytes.iter().all(|&byte| byte == 0xA5));
     }
 }
