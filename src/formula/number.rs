@@ -248,6 +248,15 @@ impl Number {
         let mut format_approx = format_approx;
         match self {
             Number::Exact(r) => {
+                // Human-scale integers print as plain decimal; avoid the
+                // BigInt remainder/division path that rational formatting uses.
+                if r.denom().is_one() {
+                    if let Some(i) = r.numer().to_i64() {
+                        if i.unsigned_abs() < 10_000_000_000 {
+                            return i.to_string();
+                        }
+                    }
+                }
                 if prefer_scientific_exact(r) {
                     // The exact fraction is unreadable (extreme magnitude, or a
                     // terminating decimal needing ~100 places like `2 + 10^-99`).
@@ -473,6 +482,11 @@ pub fn parse_number_literal(s: &str) -> Option<Number> {
     let body = t.strip_prefix('-').unwrap_or(t);
     if body.is_empty() || !body.chars().all(|c| c.is_ascii_digit() || c == '.') {
         return None;
+    }
+    if !body.contains('.') {
+        if let Ok(i) = t.parse::<i64>() {
+            return Some(Number::Exact(BigRational::from_integer(BigInt::from(i))));
+        }
     }
     parse_decimal_rational(t).map(Number::Exact)
 }
