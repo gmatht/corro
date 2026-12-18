@@ -3478,6 +3478,14 @@ impl SimpleAction {
         /// writes per frame for a handful of distinct values, every one of them
         /// across the wasm/JS boundary. Skipping a write that would not change
         /// anything is measured: it takes the per-cell cost out of the frame.
+        ///
+        /// INVARIANT: the cache must match the canvas at all times. Every
+        /// write to `fillStyle` goes through `set_fill_str`, and `restore`
+        /// (which silently reverts both styles) resets the cache. When a
+        /// writer bypassed it -- the sub-pixel stroke path assigned
+        /// `fillStyle` directly -- the cache claimed the cells' white while
+        /// the canvas held the gridline grey, and the next white fill was
+        /// skipped: the sheet painted grey with one white block.
         state: RefCell<FrameState>,
     }
 
@@ -3503,11 +3511,22 @@ impl SimpleAction {
 
         /// Set `fillStyle`, unless the context already has that colour.
         fn set_fill(&self, r: f64, g: f64, b: f64, a: f64) {
-            let colour = Self::rgba(r, g, b, a);
+            self.set_fill_str(&Self::rgba(r, g, b, a));
+        }
+
+        /// Set `fillStyle` and record it, skipping a write that would change
+        /// nothing.
+        ///
+        /// EVERY write to `fillStyle` must go through here (or otherwise
+        /// update the cache): a write that bypassed it left the cache claiming
+        /// one colour while the canvas held another, and the next fill of the
+        /// cached colour was skipped -- so body cells painted in the margin
+        /// grey of whatever was really set, once, per run of identical fills.
+        fn set_fill_str(&self, colour: &str) {
             let mut state = self.state.borrow_mut();
-            if state.fill.as_ref() != Some(&colour) {
-                let _ = self.ctx.set_fill_style_str(&colour);
-                state.fill = Some(colour);
+            if state.fill.as_deref() != Some(colour) {
+                let _ = self.ctx.set_fill_style_str(colour);
+                state.fill = Some(colour.to_string());
             }
         }
 
@@ -3531,6 +3550,12 @@ impl SimpleAction {
         }
 
         fn stroke_rect(&mut self, x: f64, y: f64, w: f64, h: f64, r: f64, g: f64, b: f64, a: f64, lw: f64) {
+            // A vertical rule expressed as a zero-width box: the shared
+            // renderer asks for a cell's left edge this way (`w = 0`,
+            // `h = row height`). A rectangle has no area, so the guard below
+            // would drop it -- and with it every vertical gridline between
+            // cells (each sub-pixel stroke is drawn as one edge, a horizontal
+            // one for a wide box). Draw the rule the caller means.
             // A stroke straddles its path, so a 1px line at an integer
             // coordinate is half outside the shape it outlines and half
             // outside the cell -- and under a scale it is antialiased across
@@ -3556,7 +3581,7 @@ impl SimpleAction {
             // on a grid whose columns are all the same fill that reads as a
             // change to the layout rather than to the line.
             if lw < 1.0 {
-                let _ = self.ctx.set_fill_style_str(&Self::rgba(r, g, b, a));
+                self.set_fill_str(&Self::rgba(r, g, b, a));
                 if w >= h {
                     self.ctx.fill_rect(x.floor(), y.floor(), w.round().max(1.0), 1.0);
                 } else {
@@ -3624,7 +3649,7 @@ impl SimpleAction {
         fn clear(&mut self, r: f64, g: f64, b: f64, a: f64) {
             let _ = self.ctx.save();
             let _ = self.ctx.set_transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
-            let _ = self.ctx.set_fill_style_str(&Self::rgba(r, g, b, a));
+            self.set_fill_str(&Self::rgba(r, g, b, a));
             let canvas = self.ctx.canvas().unwrap();
             let w = canvas.width() as f64;
             let h = canvas.height() as f64;
@@ -3731,7 +3756,14 @@ impl SimpleAction {
         }
 
         fn save(&mut self) { self.ctx.save(); }
-        fn restore(&mut self) { self.ctx.restore(); }
+
+        fn restore(&mut self) {
+            self.ctx.restore();
+            // `restore` puts `fillStyle`/`font` back to whatever they were at
+            // `save`, which the cache cannot know: drop it so the next paint
+            // assigns its own colour instead of trusting a stale one.
+            *self.state.borrow_mut() = FrameState::default();
+        }
 
         fn clip(&mut self, x: f64, y: f64, w: f64, h: f64) {
             self.ctx.begin_path();
