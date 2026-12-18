@@ -911,21 +911,6 @@ impl GuiState {
 // Rendering
 // ---------------------------------------------------------------------------
 
-/// True for data cells outside the main body: left/right margin columns,
-/// header rows, footer rows. Margin zones render dimmer than body content.
-fn is_margin_cell(
-    logical_row: usize,
-    global_col: usize,
-    hr: usize,
-    mr: usize,
-    lm: usize,
-    mc: usize,
-) -> bool {
-    !(logical_row >= hr
-        && logical_row < hr + mr
-        && global_col >= lm
-        && global_col < lm + mc)
-}
 
 fn render_to(
     grid: &rswidgets::gridview::GridView,
@@ -933,10 +918,13 @@ fn render_to(
     col_ixs: &[usize],
     col_widths: &HashMap<usize, usize>,
     display_rows: &[usize],
-    hr: usize,
-    mr: usize,
-    mc: usize,
-    lm: usize,
+    // The band sizes stay in the signature for every call site; the fill now
+    // takes each cell's margin/body status from `fill_cells` (a style bit),
+    // which is decided from the cell's address rather than from these counts.
+    _hr: usize,
+    _mr: usize,
+    _mc: usize,
+    _lm: usize,
     cursor_row: usize,
     cursor_col: usize,
     is_editing: bool,
@@ -987,9 +975,8 @@ fn render_to(
             let raw_text = model.cells.get(&key).map(|s| s.as_str()).unwrap_or("");
             // The model stores the style bit; painting needs the enum (the
             // inverse of the conversion `render::GridSink` applies on write).
-            let style = CellDisplayStyle::from_style_bits(
-                model.cell_styles.get(&key).copied().unwrap_or(0),
-            );
+            let style_bits = model.cell_styles.get(&key).copied().unwrap_or(0);
+            let style = CellDisplayStyle::from_style_bits(style_bits);
             let is_current = logical_row == cursor_row && c == cursor_col;
             let in_selection = in_selection(logical_row, c);
 
@@ -1009,7 +996,13 @@ fn render_to(
                 if is_editing { pal.cell_editing() } else { pal.cell_cursor() }
             } else if in_selection {
                 pal.cell_selected()
-            } else if is_margin_cell(logical_row, c, hr, mr, lm, mc) {
+            // The only change from the original paint: margin or body comes
+            // from `fill_cells`, which decides it from each cell's *address*
+            // (the same address it uses for the contents) and stores it as a
+            // style bit. The old test here compared the row's logical address
+            // against `HEADER_ROWS`, a ~1e9 sentinel, so no body cell was ever
+            // inside the body and the whole sheet took the margin grey.
+            } else if style_bits & crate::gui::render::GridSink::MARGIN_BIT != 0 {
                 // Margin-zone cells render dimmer so margins read as
                 // subordinate to body content — including the first margin
                 // row/col (_1/]A), same gray as the rest of the margin.

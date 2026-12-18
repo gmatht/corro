@@ -87,6 +87,10 @@ pub struct CellInfo {
     pub style: CellDisplayStyle,
     pub raw_value: Option<String>,
     pub is_agg_cell: bool,
+    /// True outside the main body: a margin column, or a header/footer row.
+    /// Decided here, from the same address as the contents, so the filler and
+    /// the painter cannot disagree about which cells are margin.
+    pub is_margin: bool,
 }
 
 /// Determine the effective display text, style, and metadata for a single cell.
@@ -230,7 +234,12 @@ pub fn compute_cell_info(
         CellDisplayStyle::Default
     };
 
-    CellInfo { formatted, style, raw_value, is_agg_cell }
+    // Only the body itself is white. Every margin column is grey -- including
+    // its header and footer rows (`]A~1`, `[A_2`, ...): those sit over a
+    // *margin column*, so the earlier "header/footer over a main column is
+    // body" test made `_2`, `_3` and the `]A` headers white as well.
+    let is_margin = !matches!(addr, CellAddr::Main { .. });
+    CellInfo { formatted, style, raw_value, is_agg_cell, is_margin }
 }
 
 /// Display style for a cell, mapped to backend-specific rendering.

@@ -11,7 +11,15 @@ use super::compute::{self, right_col_agg, CellDisplayStyle};
 /// Each backend implements this to route data to its native rendering system.
 pub trait CellSink {
     fn set_cell(&mut self, display_row: u32, display_col: u32, text: &str);
-    fn set_cell_style(&mut self, display_row: u32, display_col: u32, style: CellDisplayStyle);
+    /// `is_margin`: true outside the main body (a margin column, or a
+    /// header/footer row). The painter fills those with the margin shade.
+    fn set_cell_style(
+        &mut self,
+        display_row: u32,
+        display_col: u32,
+        style: CellDisplayStyle,
+        is_margin: bool,
+    );
     fn set_raw_cell(&mut self, display_row: u32, display_col: u32, text: &str);
     fn set_cursor(&mut self, display_row: u32, display_col: u32);
 }
@@ -180,7 +188,7 @@ pub fn fill_cells(
                     // line). Refill must be authoritative for every visible
                     // position.
                     sink.set_cell(ri as u32, c as u32, &store_text);
-                    sink.set_cell_style(ri as u32, c as u32, cell_info.style);
+                    sink.set_cell_style(ri as u32, c as u32, cell_info.style, cell_info.is_margin);
                     if !store_text.is_empty() {
                         if let Some(ref raw_val) = cell_info.raw_value {
                             sink.set_raw_cell(ri as u32, c as u32, raw_val);
@@ -196,7 +204,7 @@ pub fn fill_cells(
                     for skip in (col_ix + 1)..advance_to {
                         let skip_col = col_ixs[skip];
                         sink.set_cell(ri as u32, skip_col as u32, "");
-                        sink.set_cell_style(ri as u32, skip_col as u32, CellDisplayStyle::Default);
+                        sink.set_cell_style(ri as u32, skip_col as u32, CellDisplayStyle::Default, true);
                     }
                     col_ix = advance_to;
                 }
@@ -218,7 +226,7 @@ pub fn fill_cells(
                 // overwrite the previous frame's text at this display
                 // position, or stale content survives a scroll.
                 sink.set_cell(ri as u32, c as u32, &store_text);
-                sink.set_cell_style(ri as u32, c as u32, cell_info.style);
+                sink.set_cell_style(ri as u32, c as u32, cell_info.style, cell_info.is_margin);
                 if !store_text.is_empty() {
                     if let Some(ref raw_val) = cell_info.raw_value {
                         sink.set_raw_cell(ri as u32, c as u32, raw_val);
@@ -267,7 +275,7 @@ fn cell_display_at(g: &GridBox, logical_row: usize, hr: usize, mr: usize, c: usi
 }
 
 /// Build a CellAddr from logical row/col coordinates.
-fn cell_addr_for_coords(logical_row: usize, hr: usize, mr: usize, c: usize, lm: usize, mc: usize) -> CellAddr {
+pub(crate) fn cell_addr_for_coords(logical_row: usize, hr: usize, mr: usize, c: usize, lm: usize, mc: usize) -> CellAddr {
     if logical_row < hr {
         let hdr_row = logical_row as u32;
         if c < lm {
@@ -316,7 +324,7 @@ mod tests {
         fn set_cell(&mut self, r: u32, c: u32, text: &str) {
             self.cells.insert((r, c), text.to_string());
         }
-        fn set_cell_style(&mut self, r: u32, c: u32, style: CellDisplayStyle) {
+        fn set_cell_style(&mut self, r: u32, c: u32, style: CellDisplayStyle, _is_margin: bool) {
             self.styles.insert((r, c), style);
         }
         fn set_raw_cell(&mut self, _r: u32, _c: u32, _t: &str) {}
@@ -481,6 +489,10 @@ impl<'a> GridSink<'a> {
 
     /// The style-bit conversion, shared so a backend cannot drift from the
     /// model's numbering.
+    /// "This cell is a margin cell": the painter's fill for it. Kept in the
+    /// same byte as the display style so the two travel together.
+    pub const MARGIN_BIT: u8 = 8;
+
     pub fn style_bits(style: CellDisplayStyle) -> u8 {
         match style {
             CellDisplayStyle::Default => 0,
@@ -499,8 +511,18 @@ impl CellSink for GridSink<'_> {
     fn set_cell(&mut self, display_row: u32, display_col: u32, text: &str) {
         self.grid.set_cell(display_row, display_col, text);
     }
-    fn set_cell_style(&mut self, display_row: u32, display_col: u32, style: CellDisplayStyle) {
-        self.grid.set_cell_style(display_row, display_col, Self::style_bits(style));
+    fn set_cell_style(
+        &mut self,
+        display_row: u32,
+        display_col: u32,
+        style: CellDisplayStyle,
+        is_margin: bool,
+    ) {
+        let mut bits = Self::style_bits(style);
+        if is_margin {
+            bits |= Self::MARGIN_BIT;
+        }
+        self.grid.set_cell_style(display_row, display_col, bits);
     }
     fn set_raw_cell(&mut self, display_row: u32, display_col: u32, text: &str) {
         self.grid.set_raw_cell(display_row, display_col, text);
@@ -523,7 +545,7 @@ mod grid_sink_tests {
         {
             let mut sink = GridSink::new(&grid);
             sink.set_cell(1, 2, "hi");
-            sink.set_cell_style(1, 2, CellDisplayStyle::Hyperlink);
+            sink.set_cell_style(1, 2, CellDisplayStyle::Hyperlink, false);
             sink.set_raw_cell(1, 2, "hi");
             sink.set_cursor(1, 2);
         }
