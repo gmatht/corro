@@ -3556,6 +3556,28 @@ impl SimpleAction {
             // would drop it -- and with it every vertical gridline between
             // cells (each sub-pixel stroke is drawn as one edge, a horizontal
             // one for a wide box). Draw the rule the caller means.
+            if w <= 0.0 && h > 0.0 && lw < 1.0 {
+                // Callers work in CSS pixels (the frame sets a DPR transform),
+                // so a hairline is `1/dpr` of a unit wide: any wider and it is
+                // DPR device pixels -- a band, not a rule.
+                let dpr = web_sys::window()
+                    .map(|w| w.device_pixel_ratio())
+                    .unwrap_or(1.0)
+                    .clamp(1.0, 4.0);
+                self.set_fill_str(&Self::rgba(r, g, b, a));
+                self.ctx.fill_rect(x, y, 1.0 / dpr, h);
+                return;
+            }
+            if w > 0.0 && h <= 0.0 && lw < 1.0 {
+                // A horizontal rule, in CSS pixels like the vertical one.
+                let dpr = web_sys::window()
+                    .map(|w| w.device_pixel_ratio())
+                    .unwrap_or(1.0)
+                    .clamp(1.0, 4.0);
+                self.set_fill_str(&Self::rgba(r, g, b, a));
+                self.ctx.fill_rect(x, y, w, 1.0 / dpr);
+                return;
+            }
             // A stroke straddles its path, so a 1px line at an integer
             // coordinate is half outside the shape it outlines and half
             // outside the cell -- and under a scale it is antialiased across
