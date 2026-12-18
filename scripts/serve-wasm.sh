@@ -82,4 +82,8 @@ wasm-bindgen --target web --no-typescript --out-dir "$OUT" "$WASM"
 say ""
 say "corro is at http://127.0.0.1:$PORT/  (Ctrl+C to stop)"
 say ""
-exec python3 -m http.server "$PORT" --directory "$OUT" --bind 127.0.0.1
+# `--no-cache`: a plain `http.server` answers a conditional request with 304,
+# so a tab opened before a rebuild keeps running the module it first fetched --
+# the file on disk is new, the page is not. The module is a content-hashed
+# name only inside `web/`, so revalidation alone is not enough.
+exec python3 "$(dirname "$0")/serve-wasm-nocache.py" "$OUT" "$PORT"

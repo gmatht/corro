@@ -68,7 +68,13 @@
     // `wasm-bindgen --target web` emits a default export that fetches and
     // instantiates the sibling `.wasm`; the app's `main` runs before it
     // resolves.
-    const { default: init } = await import("./corro.js");
+    // A cache-busting query: the dev server rebuilds `corro.js` and
+    // `corro_bg.wasm` in place on every build, so a tab, a service worker or
+    // an intermediate cache holding the previous module would otherwise keep
+    // running it (and show behaviour the source no longer has). The build
+    // stamp changes with the files.
+    const stamp = Date.now();
+    const { default: init } = await import(`./corro.js?v=${stamp}`);
     await init();
   } catch (err) {
     fatal(err);
