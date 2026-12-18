@@ -34,7 +34,7 @@ fn write_sample_xlsx(path: &std::path::Path) {
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
   <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
   <Default Extension="xml" ContentType="application/xml"/>
-  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.workbook+xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
   <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
 </Types>"#,
     )
@@ -113,7 +113,7 @@ fn libreoffice_smoke_roundtrip() {
     let status = match Command::new(&bin)
         .arg("--headless")
         .arg("--convert-to")
-        .arg("tsv")
+        .arg("tsv:Text - txt - csv (StarCalc):9,34,76,1")
         .arg("--outdir")
         .arg(&outdir)
         .arg(&xlsx)
