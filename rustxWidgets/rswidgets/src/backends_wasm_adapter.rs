@@ -3550,32 +3550,34 @@ impl SimpleAction {
         }
 
         fn stroke_rect(&mut self, x: f64, y: f64, w: f64, h: f64, r: f64, g: f64, b: f64, a: f64, lw: f64) {
-            // A vertical rule expressed as a zero-width box: the shared
-            // renderer asks for a cell's left edge this way (`w = 0`,
-            // `h = row height`). A rectangle has no area, so the guard below
-            // would drop it -- and with it every vertical gridline between
-            // cells (each sub-pixel stroke is drawn as one edge, a horizontal
-            // one for a wide box). Draw the rule the caller means.
-            if w <= 0.0 && h > 0.0 && lw < 1.0 {
-                // Callers work in CSS pixels (the frame sets a DPR transform),
-                // so a hairline is `1/dpr` of a unit wide: any wider and it is
-                // DPR device pixels -- a band, not a rule.
+            // A zero-area box is one edge of a cell boundary: a vertical rule
+            // for a zero-width box, a horizontal one for a zero-height box.
+            // The shared renderer asks for both on every cell (`w = 0` for the
+            // left edge, `h = 0` for the bottom edge, both at `lw = 0.5`), and
+            // a rectangle with no area cannot be filled, so the "no area"
+            // guard below would drop them -- and with the vertical one every
+            // line between columns.
+            // Only a cell-sized edge is one of these; the tiny boxes (an empty
+            // string's underline, a one-character rule) go through the stroked
+            // path with their own geometry.
+            if w + h > 0.0 && (w <= 0.0 || h <= 0.0) && lw >= 0.4 && lw < 1.0 {
+                // Drawn the same way as the horizontal edge below: one
+                // device pixel thick, snapped to the pixel grid, so the line
+                // between two cells is as solid as the line under them. (A
+                // half-pixel centred line would be split across two device
+                // pixels at half intensity, which is what made the vertical
+                // rules look faint next to the horizontal ones.)
+                self.set_fill_str(&Self::rgba(r, g, b, a));
                 let dpr = web_sys::window()
                     .map(|w| w.device_pixel_ratio())
                     .unwrap_or(1.0)
                     .clamp(1.0, 4.0);
-                self.set_fill_str(&Self::rgba(r, g, b, a));
-                self.ctx.fill_rect(x, y, 1.0 / dpr, h);
-                return;
-            }
-            if w > 0.0 && h <= 0.0 && lw < 1.0 {
-                // A horizontal rule, in CSS pixels like the vertical one.
-                let dpr = web_sys::window()
-                    .map(|w| w.device_pixel_ratio())
-                    .unwrap_or(1.0)
-                    .clamp(1.0, 4.0);
-                self.set_fill_str(&Self::rgba(r, g, b, a));
-                self.ctx.fill_rect(x, y, w, 1.0 / dpr);
+                let px = 1.0 / dpr;
+                if w <= 0.0 {
+                    self.ctx.fill_rect((x - px / 2.0).floor(), y, px, h);
+                } else {
+                    self.ctx.fill_rect(x, (y - px / 2.0).floor(), w, px);
+                }
                 return;
             }
             // A stroke straddles its path, so a 1px line at an integer

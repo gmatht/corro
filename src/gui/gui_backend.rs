@@ -1024,9 +1024,13 @@ fn render_to(
                 dc.stroke_rect(cx, ry, cw, row_h(), acc.0, acc.1, acc.2, 1.0, 2.0);
             }
 
-            // Grid lines
+            // Grid lines. Both edges, in the same colour and width: the bottom
+            // edge of this cell and its left edge. A sub-pixel stroke is drawn
+            // as one filled edge, so a single call per cell only ever produced
+            // the horizontal rule and the sheet had no lines between columns.
             let g = pal.gridline();
             dc.stroke_rect(cx, ry, cw, row_h(), g.0, g.1, g.2, 1.0, 0.5);
+            dc.stroke_rect(cx, ry, 0.0, row_h(), g.0, g.1, g.2, 1.0, 0.5);
 
             if !raw_text.is_empty() {
                 match style {

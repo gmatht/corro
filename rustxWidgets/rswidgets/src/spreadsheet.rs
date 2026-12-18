@@ -505,9 +505,12 @@ pub fn paint(model: &SpreadsheetModel, dc: &mut dyn DrawContext, _w: i32, _h: i3
                 dc.stroke_rect(cx, ry, cw, model.row_h(), c.r, c.g, c.b, 1.0, 2.0);
             }
 
-            // grid line
+            // grid lines: the cell's bottom edge and its left edge, alike (a
+            // sub-pixel stroke is drawn as one edge, so one call per cell gave
+            // no lines between columns)
             let g = t.color(crate::core::Role::Gridline);
             dc.stroke_rect(cx, ry, cw, model.row_h(), g.r, g.g, g.b, 1.0, 0.5);
+            dc.stroke_rect(cx, ry, 0.0, model.row_h(), g.r, g.g, g.b, 1.0, 0.5);
         }
     }
 
