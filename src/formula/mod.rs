@@ -1494,9 +1494,7 @@ fn margin_control_label_after_double_equals(t: &str) -> Option<String> {
     }
 }
 
-fn control_formula_label(grid: &Grid, addr: &CellAddr) -> Option<String> {
-    let raw_owned = grid.get(addr);
-    let raw = raw_owned.as_deref()?;
+fn control_formula_label_raw(addr: &CellAddr, raw: &str) -> Option<String> {
     if matches!(
         addr,
         CellAddr::Header { .. }
@@ -1530,6 +1528,11 @@ fn control_formula_label(grid: &Grid, addr: &CellAddr) -> Option<String> {
     }
     let (_expr, label) = split_labeled_formula(raw)?;
     Some(label.to_string())
+}
+
+fn control_formula_label(grid: &Grid, addr: &CellAddr) -> Option<String> {
+    let raw_owned = grid.get(addr);
+    control_formula_label_raw(addr, raw_owned.as_deref()?)
 }
 
 fn templated_formula(grid: &Grid, addr: &CellAddr) -> Option<String> {
@@ -3026,24 +3029,54 @@ fn cell_reference_is_empty(grid: &Grid, addr: &CellAddr) -> bool {
     true
 }
 
+/// Canonical decimal integer whose display matches its stored text: no
+/// leading zero (except "0"), no plus sign, and at most 10 digits so the
+/// value is below the 1e10 point where exact display switches to scientific
+/// notation. A cell holding "12345678" needs no BigInt parse or format.
+#[inline]
+pub(crate) fn is_plain_small_integer(s: &str) -> bool {
+    is_plain_small_integer_bytes(s.as_bytes())
+}
+
+#[inline]
+pub(crate) fn is_plain_small_integer_bytes(b: &[u8]) -> bool {
+    let digits = if b.first() == Some(&b'-') { &b[1..] } else { b };
+    if digits.is_empty() || digits.len() > 10 {
+        return false;
+    }
+    if digits == b"0" {
+        return b.len() == 1;
+    }
+    if digits.len() == 8 {
+        let word = u64::from_ne_bytes(digits.try_into().unwrap());
+        let hi = word & 0xF0F0_F0F0_F0F0_F0F0;
+        let lo = word & 0x0F0F_0F0F_0F0F_0F0F;
+        if hi != 0x3030_3030_3030_3030
+            || ((lo + 0x0606_0606_0606_0606) & 0xF0F0_F0F0_F0F0_F0F0) != 0
+        {
+            return false;
+        }
+        return digits[0] != b'0';
+    }
+    if digits[0] == b'0' || !digits.iter().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    true
+}
+
 /// Display string for a cell: evaluated formula result, or raw text.
 pub fn cell_effective_display(grid: &Grid, addr: &CellAddr) -> String {
-    if let Some(label) = control_formula_label(grid, addr) {
+    let raw_cell = grid.get_cell(addr);
+    let raw = raw_cell.as_deref().unwrap_or("");
+    if let Some(label) = control_formula_label_raw(addr, raw) {
         return label;
     }
     if let Some(err) = grid.spill_error(addr) {
         return format!("#{err}");
     }
-    if let Some(v) = grid
-        .spill_followers()
-        .into_iter()
-        .find(|(a, _)| a == addr)
-        .map(|(_, v)| v)
-    {
-        return v;
+    if grid.is_spill_follower(addr) {
+        return raw.to_string();
     }
-    let raw_owned = grid.get(addr);
-    let raw = raw_owned.as_deref().unwrap_or("");
     let template_formula = templated_formula(grid, addr);
     if template_formula.is_none() && !is_formula(raw) {
         // Normalize plain numeric literals for display. Preserve date-like
@@ -3051,6 +3084,9 @@ pub fn cell_effective_display(grid: &Grid, addr: &CellAddr) -> String {
         // human-entered text instead of the internal numeric serial. Date
         // literals are still recognized by the evaluator; this only affects
         // how plain text cells are rendered.
+        if is_plain_small_integer(raw) {
+            return raw.to_string();
+        }
         if let Some(n) = parse_number_literal(raw) {
             return format_number(&n);
         }

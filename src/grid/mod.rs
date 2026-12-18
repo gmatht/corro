@@ -255,6 +255,34 @@ pub trait GridImpl {
 
     // Cell access (owned returns keep the trait object-safe)
     fn get_owned(&self, addr: &CellAddr) -> Option<String>;
+    /// Borrowed cell value for read-heavy paths such as export; small values
+    /// stay in the stack `CellStr` instead of allocating a `String`.
+    fn get_cell(&self, addr: &CellAddr) -> Option<CellStr> {
+        self.get_owned(addr).map(|s| CellStr::from(s.as_str()))
+    }
+    /// True when `addr` is a spill follower. Export checks this per cell and
+    /// must not clone the whole follower map to answer it.
+    fn is_spill_follower(&self, addr: &CellAddr) -> bool {
+        self.spill_followers().iter().any(|(a, _)| a == addr)
+    }
+    /// True when rendering a main cell can depend on anything beyond its own
+    /// raw text: headers/margins, spills, or number formats. Delimited Values
+    /// export checks this once and uses a direct path for plain integers.
+    fn has_export_side_state(&self) -> bool {
+        true
+    }
+    /// Append plain small-integer main cells for `col_start..col_end` of one
+    /// row, separated by `delim`. Return false on a cell that needs the slow
+    /// display path; the caller discards any partial output and uses the slow
+    /// path for that row.
+    fn append_plain_main_cells(
+        &self,
+        row: u32,
+        col_start: u32,
+        col_end: u32,
+        delim: char,
+        out: &mut String,
+    ) -> bool;
     fn text(&self, addr: &CellAddr) -> String;
     fn set_owned(&mut self, addr: &CellAddr, value: String);
     fn set(&mut self, addr: &CellAddr, value: String);
@@ -555,6 +583,31 @@ impl GridBox {
     /// Convenience owned-get that mirrors the old Grid::get (returns owned String)
     pub fn get(&self, addr: &CellAddr) -> Option<String> {
         self.inner.get_owned(addr)
+    }
+
+    /// Borrowed cell value without a per-cell `String` allocation.
+    pub fn get_cell(&self, addr: &CellAddr) -> Option<CellStr> {
+        self.inner.get_cell(addr)
+    }
+
+    pub fn is_spill_follower(&self, addr: &CellAddr) -> bool {
+        self.inner.is_spill_follower(addr)
+    }
+
+    pub fn has_export_side_state(&self) -> bool {
+        self.inner.has_export_side_state()
+    }
+
+    pub(crate) fn append_plain_main_cells(
+        &self,
+        row: u32,
+        col_start: u32,
+        col_end: u32,
+        delim: char,
+        out: &mut String,
+    ) -> bool {
+        self.inner
+            .append_plain_main_cells(row, col_start, col_end, delim, out)
     }
 
     pub fn text(&self, addr: &CellAddr) -> String {
@@ -2487,8 +2540,10 @@ impl Grid {
     }
 
     pub fn get(&self, addr: &CellAddr) -> Option<CellStr> {
-        if let Some(v) = self.spill_followers.get(addr) {
-            return Some(CellStr::from(v.as_str()));
+        if !self.spill_followers.is_empty() {
+            if let Some(v) = self.spill_followers.get(addr) {
+                return Some(CellStr::from(v.as_str()));
+            }
         }
         match addr {
             CellAddr::Header { row, col } => self
@@ -3046,6 +3101,62 @@ impl GridImpl for Grid {
 
     fn get_owned(&self, addr: &CellAddr) -> Option<String> {
         self.get(addr).map(|s| s.to_string())
+    }
+
+    fn get_cell(&self, addr: &CellAddr) -> Option<CellStr> {
+        Grid::get(self, addr)
+    }
+
+    fn is_spill_follower(&self, addr: &CellAddr) -> bool {
+        self.spill_followers.contains_key(addr)
+    }
+
+    fn has_export_side_state(&self) -> bool {
+        !self.header.is_empty()
+            || !self.footer.is_empty()
+            || !self.left.is_empty()
+            || !self.right.is_empty()
+            || !self.spill_followers.is_empty()
+            || !self.spill_errors.is_empty()
+            || !self.col_all_formats.is_empty()
+            || !self.col_data_formats.is_empty()
+            || !self.col_special_formats.is_empty()
+            || !self.cell_formats.is_empty()
+    }
+
+    fn append_plain_main_cells(
+        &self,
+        row: u32,
+        col_start: u32,
+        col_end: u32,
+        delim: char,
+        out: &mut String,
+    ) -> bool {
+        // The caller only takes this path when has_export_side_state is false,
+        // so main cells have no spills or formats and plain integers show raw.
+        let mut first = true;
+        self.main.for_row_cells(row, col_start, col_end, &mut |_, tag, word| {
+            if !first {
+                out.push(delim);
+            }
+            first = false;
+            match tag {
+                0 => true,
+                1..=8 => {
+                    let bytes = word.to_ne_bytes();
+                    let text = &bytes[..tag as usize];
+                    if !crate::formula::is_plain_small_integer_bytes(text) {
+                        return false;
+                    }
+                    // SAFETY: is_plain_small_integer_bytes returned true, so
+                    // text is an optional '-' followed by ASCII digits. That
+                    // is valid UTF-8.
+                    out.push_str(unsafe { std::str::from_utf8_unchecked(text) });
+                    true
+                }
+                _ => false,
+            }
+        })
     }
 
     fn set_owned(&mut self, addr: &CellAddr, value: String) {

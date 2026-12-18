@@ -111,6 +111,7 @@ fn uninit_inline_buf() -> [MaybeUninit<u8>; CELLSTR_INLINE] {
 }
 
 impl CellStr {
+    #[inline]
     fn from_inline(word: u64, len: u8) -> Self {
         let mut buf = uninit_inline_buf();
         // The buffer is 32 bytes, so the 8-byte write cannot pass its end.
@@ -715,8 +716,88 @@ impl MainStore {
     pub fn get(&self, row: u32, col: u32) -> Option<CellStr> {
         let (band_i, col_chunk, idx) = split(row, col);
         let chunk = self.bands.get(band_i)?.cols.get(&col_chunk)?;
-        let (tag, word) = read_cell(chunk, &self.words, &self.tags, idx);
-        decode(&self.arena, &self.escapes, tag, word)
+        let (tag, word) = match chunk {
+            // Dense chunks are the common case for full rows. Read the tag
+            // and word here so short text skips `read_cell` and `decode` calls.
+            Chunk::Dense { block, .. } => {
+                let tag = dense_tag(&self.tags, *block, idx);
+                if tag == TAG_EMPTY {
+                    return None;
+                }
+                (tag, dense_word(&self.words, *block, idx))
+            }
+            Chunk::Small(_) => read_cell(chunk, &self.words, &self.tags, idx),
+        };
+        match tag {
+            TAG_EMPTY => None,
+            1..=8 => Some(CellStr::from_inline(word, tag)),
+            _ => decode(&self.arena, &self.escapes, tag, word),
+        }
+    }
+
+    /// Visit raw cells in one row, in column order. The callback returns
+    /// false to stop early. An empty row visits every column with
+    /// (TAG_EMPTY, 0). This resolves the band and column chunk once per run,
+    /// so row export avoids one directory lookup per cell.
+    pub(crate) fn for_row_cells(
+        &self,
+        row: u32,
+        col_start: u32,
+        col_end: u32,
+        f: &mut dyn FnMut(u32, u8, u64) -> bool,
+    ) -> bool {
+        if col_start >= col_end {
+            return true;
+        }
+        let band_i = row / CHUNK_ROWS;
+        let base = (row % CHUNK_ROWS) as u16 * CHUNK_COLS as u16;
+        let band = self.bands.get(band_i);
+        let first_chunk = col_start / CHUNK_COLS;
+        let last_chunk = (col_end - 1) / CHUNK_COLS;
+        for col_chunk in first_chunk..=last_chunk {
+            let c0 = col_start.max(col_chunk * CHUNK_COLS);
+            let c1 = col_end.min((col_chunk + 1) * CHUNK_COLS);
+            if c0 >= c1 {
+                continue;
+            }
+            let chunk = band.and_then(|b| b.cols.get(&col_chunk));
+            match chunk {
+                Some(Chunk::Dense { block, .. }) => {
+                    for c in c0..c1 {
+                        let idx = base + (c - col_chunk * CHUNK_COLS) as u16;
+                        let tag = dense_tag(&self.tags, *block, idx);
+                        let word = if tag == TAG_EMPTY {
+                            0
+                        } else {
+                            dense_word(&self.words, *block, idx)
+                        };
+                        if !f(c, tag, word) {
+                            return false;
+                        }
+                    }
+                }
+                Some(Chunk::Small(v)) => {
+                    for c in c0..c1 {
+                        let idx = base + (c - col_chunk * CHUNK_COLS) as u16;
+                        let (tag, word) = match v.binary_search_by_key(&idx, |cell| cell.idx) {
+                            Ok(i) => (v[i].tag, v[i].word),
+                            Err(_) => (TAG_EMPTY, 0),
+                        };
+                        if !f(c, tag, word) {
+                            return false;
+                        }
+                    }
+                }
+                None => {
+                    for c in c0..c1 {
+                        if !f(c, TAG_EMPTY, 0) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
     }
 
     /// Insert or replace one cell. Returns width and formula facts for the

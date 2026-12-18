@@ -1072,11 +1072,19 @@ pub fn export_cell_text(
 
 
 fn needs_csv_quoting(s: &str, delim: char) -> bool {
-    s.contains(delim) || s.contains('"') || s.contains('\n') || s.contains('\r')
+    s.bytes()
+        .any(|b| b == b'"' || b == b'\n' || b == b'\r' || (delim.is_ascii() && b == delim as u8))
 }
 
-fn csv_quote(s: &str) -> String {
-    format!("\"{}\"", s.replace('"', "\"\""))
+fn push_csv_quoted(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        if ch == '"' {
+            out.push('"');
+        }
+        out.push(ch);
+    }
+    out.push('"');
 }
 
 /// Column span for TSV/CSV; the row order and [`export_delimited`] share it.
@@ -1263,6 +1271,10 @@ fn export_delimited(
         row_key_col,
         content,
         generic_rebase,
+        line: String::with_capacity(256),
+        plain_values: content == ExportContent::Values && !grid.has_export_side_state(),
+        main_rows: grid.main_rows(),
+        main_cols: mc,
     };
     for_each_delimited_row(grid, &mut |r| writer.row(r));
 }
@@ -1277,28 +1289,74 @@ struct DelimitedWriter<'a> {
     row_key_col: bool,
     content: ExportContent,
     generic_rebase: Option<(i32, i32)>,
+    line: String,
+    plain_values: bool,
+    main_rows: usize,
+    main_cols: usize,
 }
 
 impl DelimitedWriter<'_> {
     fn row(&mut self, r: usize) {
+        self.line.clear();
         if self.row_key_col {
-            let _ = write!(self.out, "{}", sheet_row_label(r, self.grid.main_rows()));
-            let _ = write!(self.out, "{}", self.delim);
+            self.line.push_str(&sheet_row_label(r, self.main_rows));
+            self.line.push(self.delim);
         }
+        let fast_row = self.plain_values
+            && r >= HEADER_ROWS
+            && r < HEADER_ROWS + self.main_rows;
+        let fast_row_idx = if fast_row { (r - HEADER_ROWS) as u32 } else { 0 };
+        let main_col_start = self.col_start.max(MARGIN_COLS);
+        let main_col_end = self.col_end.min(MARGIN_COLS + self.main_cols);
         let mut first = true;
-        for c in self.col_start..self.col_end {
+        let mut c = self.col_start;
+        while c < self.col_end {
+            if fast_row && c == main_col_start && main_col_start < main_col_end {
+                let saved = self.line.len();
+                if !first {
+                    self.line.push(self.delim);
+                }
+                if self.grid.append_plain_main_cells(
+                    fast_row_idx,
+                    (main_col_start - MARGIN_COLS) as u32,
+                    (main_col_end - MARGIN_COLS) as u32,
+                    self.delim,
+                    &mut self.line,
+                ) {
+                    first = false;
+                    c = main_col_end;
+                    continue;
+                }
+                self.line.truncate(saved);
+            }
             if !first {
-                let _ = write!(self.out, "{}", self.delim);
+                self.line.push(self.delim);
             }
             first = false;
+            if fast_row && c >= main_col_start && c < main_col_end {
+                let addr = CellAddr::Main {
+                    row: fast_row_idx,
+                    col: (c - MARGIN_COLS) as u32,
+                };
+                if let Some(cell) = self.grid.get_cell(&addr) {
+                    let text = cell.as_str();
+                    if crate::formula::is_plain_small_integer(text) {
+                        self.line.push_str(text);
+                        c += 1;
+                        continue;
+                    }
+                }
+            }
             let val = export_cell_text(self.grid, r, c, self.content, self.generic_rebase, true);
             if self.delim == ',' && needs_csv_quoting(&val, self.delim) {
-                let _ = write!(self.out, "{}", csv_quote(&val));
+                push_csv_quoted(&mut self.line, &val);
             } else {
-                let _ = write!(self.out, "{}", val);
+                self.line.push_str(&val);
             }
+            c += 1;
         }
-        let _ = writeln!(self.out);
+        self.line.push('\n');
+        let _ = self.out.write_all(self.line.as_bytes());
     }
 }
 
@@ -1861,7 +1919,7 @@ mod tests {
                 }
                 first = false;
                 if delim == ',' && needs_csv_quoting(val, delim) {
-                    out.push_str(&csv_quote(val));
+                    push_csv_quoted(&mut out, val);
                 } else {
                     out.push_str(val);
                 }
@@ -2227,6 +2285,65 @@ mod tests {
         let tsv = String::from_utf8(out).unwrap();
         let first = tsv.lines().next().expect("at least one line");
         assert_eq!(first, "V1\tV2", "first line should be data, not A/B");
+    }
+
+    #[test]
+    fn delimited_plain_row_fast_path_and_fallback_cover_mixed_cells() {
+        let mut grid = crate::grid::Grid::new(4, 6);
+        let rows: [[&str; 6]; 4] = [
+            ["0", "42", "", "-7", "12345678", ""],
+            ["10", "=1+2", "", "20", "-5", "123"],
+            ["x", "", "hello", "7", "", "-8"],
+            ["007", "", "0", "42", "", "-9"],
+        ];
+        for (r, row) in rows.iter().enumerate() {
+            for (c, val) in row.iter().enumerate() {
+                if !val.is_empty() {
+                    grid.set(
+                        &CellAddr::Main {
+                            row: r as u32,
+                            col: c as u32,
+                        },
+                        (*val).into(),
+                    );
+                }
+            }
+        }
+        let gb = crate::grid::GridBox::from(grid);
+        assert!(!gb.has_export_side_state());
+
+        // Row 0 is plain integers and empty cells: the row-level fast path
+        // accepts it and preserves the empty fields.
+        let mut fast = String::new();
+        assert!(gb.append_plain_main_cells(0, 0, 6, ',', &mut fast));
+        assert_eq!(fast, "0,42,,-7,12345678,");
+
+        // Formulas, strings, and leading zeros need display semantics; each
+        // one rejects the row-level path so the writer must fall back.
+        for row in 1..4 {
+            let mut partial = String::new();
+            assert!(
+                !gb.append_plain_main_cells(row, 0, 6, ',', &mut partial),
+                "row {row} must reject the plain row path"
+            );
+        }
+
+        let opts = DelimitedExportOptions {
+            include_header_row: false,
+            include_margins: false,
+            include_row_label_column: false,
+            content: ExportContent::Values,
+        };
+        let mut out = Vec::new();
+        export_tsv_with_options(&gb, &mut out, &opts);
+        let tsv = String::from_utf8(out).unwrap();
+        let expected = concat!(
+            "0\t42\t\t-7\t12345678\t\n",
+            "10\t3\t\t20\t-5\t123\n",
+            "x\t\thello\t7\t\t-8\n",
+            "7\t\t0\t42\t\t-9\n",
+        );
+        assert_eq!(tsv, expected);
     }
 
     #[test]
