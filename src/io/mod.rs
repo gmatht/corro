@@ -1,6 +1,6 @@
 //! Append-only log I/O, file watching, and tabular import for multi-instance sync.
 
-use crate::grid::{CellAddr, ColumnAddr};
+use crate::grid::{is_ascii_words, CellAddr, ColumnAddr};
 use crate::ops::{
     append_line, apply_line, apply_log_line_to_workbook, apply_workbook_op, Op, SheetState,
     WorkbookOp, WorkbookSnapshot, WorkbookState, LOG_HEADER_PREFIX, LOG_VERSION,
@@ -1077,6 +1077,62 @@ fn strip_eol(line: &str) -> &str {
     }
 }
 
+/// Decode one buffered line as UTF-8. An ASCII line (checked in 8-byte words)
+/// is valid UTF-8 without a second pass; anything else takes the standard
+/// validator, so the error kind matches `BufRead::read_line`.
+fn line_as_str(line: &[u8]) -> std::io::Result<&str> {
+    if is_ascii_words(line) {
+        // SAFETY: ASCII bytes are valid UTF-8.
+        return Ok(unsafe { std::str::from_utf8_unchecked(line) });
+    }
+    std::str::from_utf8(line).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "stream did not contain valid UTF-8",
+        )
+    })
+}
+
+/// True when `bytes` holds `needle`.  The 8-byte word test avoids the
+/// 4-byte `usize` chunks that `str::contains` and `[u8]::contains` use on
+/// P32L64.
+#[inline]
+fn contains_byte_words(bytes: &[u8], needle: u8) -> bool {
+    const LO: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let rep = (needle as u64) * 0x0101_0101_0101_0101;
+    let lane_mask = |word: u64| {
+        let x = word ^ rep;
+        !(((x & LO) + LO) | x | LO) & HI
+    };
+    if bytes.len() == 72 {
+        // SAFETY: the length check makes every load read 8 bytes inside the
+        // slice. Newlines are not quotes, so the caller can pass the buffered
+        // 72-byte row before its newline is stripped.
+        let found = unsafe {
+            let p = bytes.as_ptr();
+            lane_mask(p.cast::<u64>().read_unaligned())
+                | lane_mask(p.add(8).cast::<u64>().read_unaligned())
+                | lane_mask(p.add(16).cast::<u64>().read_unaligned())
+                | lane_mask(p.add(24).cast::<u64>().read_unaligned())
+                | lane_mask(p.add(32).cast::<u64>().read_unaligned())
+                | lane_mask(p.add(40).cast::<u64>().read_unaligned())
+                | lane_mask(p.add(48).cast::<u64>().read_unaligned())
+                | lane_mask(p.add(56).cast::<u64>().read_unaligned())
+                | lane_mask(p.add(64).cast::<u64>().read_unaligned())
+        };
+        return found != 0;
+    }
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        let word = u64::from_ne_bytes(chunk.try_into().unwrap());
+        if lane_mask(word) != 0 {
+            return true;
+        }
+    }
+    chunks.remainder().contains(&needle)
+}
+
 fn insert_main_row(state: &mut SheetState, row: u32, fields: Vec<String>) {
     for (ci, val) in fields.into_iter().enumerate() {
         if !val.is_empty() {
@@ -1100,14 +1156,14 @@ fn import_delimited_reader<R: BufRead>(
     // when it is all non-numeric and one of the next eight rows holds a
     // number.  Hold only those, then insert a row and forget it.
     let mut head: Vec<Vec<String>> = Vec::with_capacity(9);
-    let mut line = String::new();
+    let mut line: Vec<u8> = Vec::new();
     let mut max_cols = 0usize;
     while head.len() < 9 {
         line.clear();
-        if reader.read_line(&mut line)? == 0 {
+        if reader.read_until(b'\n', &mut line)? == 0 {
             break;
         }
-        let fields = fields_of(strip_eol(&line), delim);
+        let fields = fields_of(strip_eol(line_as_str(&line)?), delim);
         max_cols = max_cols.max(fields.len());
         head.push(fields);
     }
@@ -1159,11 +1215,11 @@ fn import_delimited_reader<R: BufRead>(
     // arrive and nothing else is held.
     loop {
         line.clear();
-        if reader.read_line(&mut line)? == 0 {
+        if reader.read_until(b'\n', &mut line)? == 0 {
             break;
         }
-        let text = strip_eol(&line);
-        if delim != ',' || !text.contains('"') {
+        let text = strip_eol(line_as_str(&line)?);
+        if delim != ',' || !contains_byte_words(&line, b'"') {
             let fields = state.grid.set_main_row_unquoted(data_rows, text, delim);
             max_cols = max_cols.max(fields);
         } else {
@@ -1876,6 +1932,20 @@ addr: CellAddr::Header {
                 .as_deref(),
             Some("25")
         );
+    }
+
+    #[test]
+    fn line_scanner_word_paths_for_72_byte_rows() {
+        let mut row = b"12345678,12345678,12345678,12345678,12345678,12345678,12345678,12345678\n".to_vec();
+        assert_eq!(row.len(), 72);
+        assert!(is_ascii_words(&row));
+        assert!(!contains_byte_words(&row, b'"'));
+        assert!(contains_byte_words(&row, b'2'));
+        assert!(!contains_byte_words(&row, b'x'));
+        row[64] = b'"';
+        assert!(contains_byte_words(&row, b'"'));
+        row[64] = 0x80;
+        assert!(!is_ascii_words(&row));
     }
 
     #[test]
