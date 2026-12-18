@@ -12,6 +12,7 @@ use crate::formula::{is_formula, parse_numeric_or_date_literal, Number};
 pub mod mainstore;
 pub mod store;
 pub use mainstore::CellStr;
+pub(crate) use mainstore::is_ascii_words;
 use mainstore::MainStore;
 
 pub const HEADER_ROWS: usize = 999_999_999;
@@ -1003,10 +1004,22 @@ impl ColCounts {
     #[inline]
     fn inc(&mut self, c: u32) {
         let i = c as usize;
+        if let Some(slot) = self.dense.get_mut(i) {
+            *slot += 1;
+            return;
+        }
+        self.inc_slow(c);
+    }
+
+    /// Grow the dense area for a low column, or bump the sparse map for a
+    /// high column. Cold: row imports only reach it on the first cell of a
+    /// column, while the dense increment is the per-cell hot path.
+    #[cold]
+    #[inline(never)]
+    fn inc_slow(&mut self, c: u32) {
+        let i = c as usize;
         if i < COUNT_DENSE_MAX {
-            if self.dense.len() <= i {
-                self.dense.resize(i + 1, 0);
-            }
+            self.dense.resize(i + 1, 0);
             self.dense[i] += 1;
         } else {
             *self.sparse.entry(c).or_insert(0) += 1;
@@ -1516,27 +1529,11 @@ impl Grid {
         }
     }
 
-    /// ASCII test in 8-byte words. `str::is_ascii` uses `usize` words, so it
-    /// checks 4 bytes at a time on P32L64 and needs two loop passes for an
-    /// 8-byte value; a `u64` word check does the same work in one load on both
-    /// targets.
-    #[inline]
-    fn is_ascii_words(bytes: &[u8]) -> bool {
-        let mut chunks = bytes.chunks_exact(8);
-        for chunk in &mut chunks {
-            let word = u64::from_ne_bytes(chunk.try_into().unwrap());
-            if word & 0x8080_8080_8080_8080 != 0 {
-                return false;
-            }
-        }
-        chunks.remainder().iter().all(|&b| b < 0x80)
-    }
-
     /// Display width a stored value contributes (`chars + 1`), matching the
     /// per-cell term in `content_width_for_column`.
     #[inline]
     fn display_width(value: &str) -> usize {
-        if Self::is_ascii_words(value.as_bytes()) {
+        if is_ascii_words(value.as_bytes()) {
             value.len() + 1
         } else {
             value.chars().count() + 1
@@ -1565,18 +1562,24 @@ impl Grid {
         }
     }
 
-    /// Adjust the formula-cell counter for a write transition (`None` old =
-    /// fresh insert). Counts the same predicate `refresh_spills` scans for.
+    /// Adjust the formula-cell counter for a write transition.
     #[inline]
-    fn note_formula_replace(&mut self, old: Option<&String>, new_is_formula: bool) {
-        let old_is = old.is_some_and(|v| is_formula(v));
-        if old_is != new_is_formula {
+    fn note_formula_change(&mut self, old_is_formula: bool, new_is_formula: bool) {
+        if old_is_formula != new_is_formula {
             if new_is_formula {
                 self.formula_cell_count += 1;
             } else {
                 self.formula_cell_count = self.formula_cell_count.saturating_sub(1);
             }
         }
+    }
+
+    /// Adjust the formula-cell counter for a write transition (`None` old =
+    /// fresh insert). Counts the same predicate `refresh_spills` scans for.
+    #[inline]
+    fn note_formula_replace(&mut self, old: Option<&String>, new_is_formula: bool) {
+        let old_is = old.is_some_and(|v| is_formula(v));
+        self.note_formula_change(old_is, new_is_formula);
     }
 
     /// Recount formula cells from the primary maps. O(n); used after bulk
@@ -2596,15 +2599,15 @@ impl Grid {
             None => {
                 self.main_col_counts.inc(c);
                 Self::width_inc(&mut self.col_content_widths, gc, w);
-                self.note_formula_replace(None, new_is_formula);
+                self.note_formula_change(false, new_is_formula);
                 true
             }
             Some(old) => {
-                self.note_formula_replace(Some(&old), new_is_formula);
+                self.note_formula_change(old.is_formula, new_is_formula);
                 Self::width_replace(
                     &mut self.col_content_widths,
                     gc,
-                    Self::display_width(&old),
+                    old.width,
                     w,
                 );
                 false
